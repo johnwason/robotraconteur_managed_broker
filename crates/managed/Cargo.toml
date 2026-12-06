@@ -1,0 +1,22 @@
+[package]
+name = "robotraconteur-managed"
+description = "ManagedTransport member for the Rust Robot Raconteur node (to become transport/managed.rs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+robotraconteur = { workspace = true }
+robotraconteur-managed-proto = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+robotraconteur-test = { workspace = true }
+tracing-subscriber = { workspace = true }

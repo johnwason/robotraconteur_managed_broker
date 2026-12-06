@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/managed-proto",
+    "crates/broker",
+    "crates/broker-cli",
+    "crates/managed",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+robotraconteur = { path = "../../rr_rust/robotraconteur_rust/crates/robotraconteur" }
+robotraconteur-test = { path = "../../rr_rust/robotraconteur_rust/crates/robotraconteur-test" }
+robotraconteur-managed-proto = { path = "crates/managed-proto" }
+robotraconteur-broker = { path = "crates/broker" }
+robotraconteur-managed = { path = "crates/managed" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-util = "0.7"
+async-trait = "0.1"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"

@@ -1,0 +1,300 @@
+//! Wire protocol of the Robot Raconteur **ManagedTransport** (spec: `managed_transport.md`,
+//! protocol version 1). Shared by the broker library and the Rust member.
+//!
+//! * constants, scheme rules and tickets;
+//! * message element helpers (strings, `uint32`, `string{list}`, `string{string}`);
+//! * the data stream preface (`RRMT`);
+//! * the control link: message format 2 framing, the `ManagedConnect` handshake and the
+//!   `ManagedNodeControl` transactions ([`ControlLink`]).
+
+#![allow(clippy::result_large_err)]
+
+mod control;
+mod elements;
+mod handshake;
+mod preface;
+
+pub use control::{ControlHandler, ControlLink, ControlLinkConfig};
+pub use elements::*;
+pub use handshake::*;
+pub use preface::*;
+
+use rand::RngCore;
+
+/// Control protocol version (handshake `version` element).
+pub const CONTROL_VERSION: u32 = 1;
+/// Data stream preface version.
+pub const PREFACE_VERSION: u16 = 1;
+/// Data stream preface magic.
+pub const PREFACE_MAGIC: &[u8; 4] = b"RRMT";
+/// Ticket length limits in bytes.
+pub const MIN_TICKET_LEN: usize = 16;
+pub const MAX_TICKET_LEN: usize = 64;
+/// Service path of control transactions.
+pub const CONTROL_SERVICE_PATH: &str = "ManagedNodeControl";
+/// StreamOp member name of the handshake.
+pub const HANDSHAKE_OP: &str = "ManagedConnect";
+
+/// Control operations.
+pub mod ops {
+    pub const REQUEST_TRANSPORT_CONNECTION: &str = "RequestTransportConnection";
+    pub const SERVICES_CHANGED: &str = "ServicesChanged";
+    pub const QUERY_NODES: &str = "QueryNodes";
+    pub const INCOMING_TRANSPORT_CONNECTION: &str = "IncomingTransportConnection";
+    pub const GET_LOCAL_NODE_SERVICES: &str = "GetLocalNodeServices";
+    pub const CLOSE_CONNECTIONS: &str = "CloseConnections";
+}
+
+/// Handshake flags.
+pub mod flags {
+    pub const EXCLUSIVE: &str = "exclusive";
+    pub const CLOSE_DIRECT_ON_BROKER_LOSS: &str = "close_direct_on_broker_loss";
+}
+
+/// Member capabilities.
+pub mod capabilities {
+    pub const CAN_LISTEN: &str = "can_listen";
+    pub const FDPASS: &str = "fdpass";
+}
+
+/// Data stream modes.
+pub mod modes {
+    pub const DIRECT: &str = "direct";
+    pub const BROKER: &str = "broker";
+}
+
+/// Preface status codes.
+pub mod status {
+    pub const OK: u16 = 0;
+    pub const BAD_TICKET: u16 = 1;
+    pub const UNSUPPORTED_VERSION: u16 = 2;
+    pub const EXPIRED: u16 = 3;
+    pub const MALFORMED: u16 = 4;
+}
+
+/// Name of the environment variable used to bootstrap broker-launched processes.
+pub const BROKERS_ENV_VAR: &str = "ROBOTRACONTEUR_MANAGED_BROKERS";
+
+/// Built-in schemes that a managed instance may not claim.
+pub const RESERVED_SCHEMES: &[&str] = &[
+    "rr+local",
+    "rr+tcp",
+    "rrs+tcp",
+    "rr+ws",
+    "rrs+ws",
+    "rr+wss",
+    "rrs+wss",
+    "rr+intra",
+    "rr+usb",
+    "rr+pci",
+    "rr+bluetooth",
+    "rr+quic",
+    "rrs+quic",
+    "tcp",
+];
+
+/// `^[a-z][a-z0-9+.-]*$`
+pub fn is_valid_scheme(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_lowercase())
+        && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, '+' | '.' | '-'))
+}
+
+pub fn is_reserved_scheme(s: &str) -> bool {
+    RESERVED_SCHEMES.contains(&s)
+}
+
+/// `^[A-Za-z0-9_-]{1,32}\.sock$`
+pub fn is_valid_listen_name(s: &str) -> bool {
+    match s.strip_suffix(".sock") {
+        Some(stem) => {
+            !stem.is_empty()
+                && stem.len() <= 32
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+        None => false,
+    }
+}
+
+/// Lower-case hex encoding of a ticket.
+pub fn encode_ticket(t: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut o = String::with_capacity(t.len() * 2);
+    for b in t {
+        o.push(D[(b >> 4) as usize] as char);
+        o.push(D[(b & 0xf) as usize] as char);
+    }
+    o
+}
+
+/// Decode a hex ticket; `None` if malformed or out of the 16..=64 byte range.
+pub fn decode_ticket(hex: &str) -> Option<Vec<u8>> {
+    let b = hex.as_bytes();
+    if !b.len().is_multiple_of(2) || b.len() / 2 < MIN_TICKET_LEN || b.len() / 2 > MAX_TICKET_LEN {
+        return None;
+    }
+    let digit = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    b.chunks(2)
+        .map(|p| Some((digit(p[0])? << 4) | digit(p[1])?))
+        .collect()
+}
+
+/// A new random ticket (hex), from the OS random source.
+pub fn new_ticket_bytes(len: usize) -> Vec<u8> {
+    let mut t = vec![0u8; len.clamp(MIN_TICKET_LEN, MAX_TICKET_LEN)];
+    rand::rngs::OsRng.fill_bytes(&mut t);
+    t
+}
+
+/// A new random 16 byte ticket, hex encoded.
+pub fn new_ticket() -> String {
+    encode_ticket(&new_ticket_bytes(MIN_TICKET_LEN))
+}
+
+/// Constant time comparison (length is not secret).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
+/// A random alphanumeric string (listener names).
+pub fn random_name(len: usize) -> String {
+    const C: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut b = vec![0u8; len];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b.iter().map(|x| C[(*x as usize) % C.len()] as char).collect()
+}
+
+/// One entry of `ROBOTRACONTEUR_MANAGED_BROKERS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerEnvEntry {
+    pub schemes: Vec<String>,
+    /// Socket path, or `fd:<N>`.
+    pub target: BrokerTarget,
+    pub token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrokerTarget {
+    Path(String),
+    Fd(i32),
+}
+
+impl std::fmt::Display for BrokerEnvEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@", self.schemes.join(","))?;
+        match &self.target {
+            BrokerTarget::Path(p) => write!(f, "{p}")?,
+            BrokerTarget::Fd(n) => write!(f, "fd:{n}")?,
+        }
+        if let Some(t) = &self.token {
+            write!(f, "#{t}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse `ROBOTRACONTEUR_MANAGED_BROKERS` (spec §6).
+pub fn parse_brokers_env(v: &str) -> robotraconteur::RRResult<Vec<BrokerEnvEntry>> {
+    use robotraconteur::RRError;
+    let mut out = Vec::new();
+    for entry in v.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let (schemes, rest) = entry.split_once('@').ok_or_else(|| {
+            RRError::invalid_argument(format!("Invalid {BROKERS_ENV_VAR} entry \"{entry}\""))
+        })?;
+        let schemes: Vec<String> = schemes
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if schemes.is_empty() {
+            return Err(RRError::invalid_argument(format!(
+                "No schemes in {BROKERS_ENV_VAR} entry \"{entry}\""
+            )));
+        }
+        let (target, token) = match rest.rsplit_once('#') {
+            Some((t, tok)) => (t, Some(tok.to_string())),
+            None => (rest, None),
+        };
+        if target.is_empty() {
+            return Err(RRError::invalid_argument(format!(
+                "No target in {BROKERS_ENV_VAR} entry \"{entry}\""
+            )));
+        }
+        let target = match target.strip_prefix("fd:") {
+            Some(n) => BrokerTarget::Fd(n.parse().map_err(|_| {
+                RRError::invalid_argument(format!("Invalid fd in {BROKERS_ENV_VAR} entry \"{entry}\""))
+            })?),
+            None => BrokerTarget::Path(target.to_string()),
+        };
+        out.push(BrokerEnvEntry {
+            schemes,
+            target,
+            token,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tickets() {
+        let t = new_ticket();
+        assert_eq!(t.len(), 32);
+        let b = decode_ticket(&t).unwrap();
+        assert_eq!(encode_ticket(&b), t);
+        assert!(decode_ticket("abc").is_none());
+        assert!(decode_ticket(&"0".repeat(30)).is_none());
+        assert!(decode_ticket(&"zz".repeat(16)).is_none());
+        assert_eq!(decode_ticket(&"AB".repeat(16)).unwrap(), vec![0xab; 16]);
+        assert!(constant_time_eq(&b, &b));
+        assert!(!constant_time_eq(&b, &b[1..]));
+    }
+
+    #[test]
+    fn schemes_and_names() {
+        assert!(is_valid_scheme("rr+workers"));
+        assert!(!is_valid_scheme("Rr+x"));
+        assert!(!is_valid_scheme("rr workers"));
+        assert!(is_reserved_scheme("rr+tcp"));
+        assert!(is_valid_listen_name("abc_D-9.sock"));
+        assert!(!is_valid_listen_name(".sock"));
+        assert!(!is_valid_listen_name("../x.sock"));
+        assert!(!is_valid_listen_name(&format!("{}.sock", "a".repeat(33))));
+    }
+
+    #[test]
+    fn env() {
+        let e = parse_brokers_env(" rr+a, rr+b@/tmp/x#y.sock#tok ; ;rr+c@fd:5").unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].schemes, vec!["rr+a", "rr+b"]);
+        assert_eq!(e[0].target, BrokerTarget::Path("/tmp/x#y.sock".into()));
+        assert_eq!(e[0].token.as_deref(), Some("tok"));
+        assert_eq!(e[1].target, BrokerTarget::Fd(5));
+        assert_eq!(e[1].token, None);
+        assert_eq!(e[1].to_string(), "rr+c@fd:5");
+        assert!(parse_brokers_env("nothing").is_err());
+        assert!(parse_brokers_env("@/x").is_err());
+        assert!(parse_brokers_env("rr+a@fd:x").is_err());
+        assert!(parse_brokers_env("").unwrap().is_empty());
+    }
+}

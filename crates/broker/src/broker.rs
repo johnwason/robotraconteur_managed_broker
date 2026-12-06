@@ -1,0 +1,1129 @@
+use crate::policy::*;
+use crate::provider::*;
+use async_trait::async_trait;
+use robotraconteur::message::{MessageElement, MessageEntry};
+use robotraconteur::transport::{parse_connection_url, ParsedConnectionUrl};
+use robotraconteur::{NodeID, RRError, RRResult};
+use robotraconteur_managed_proto::*;
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, oneshot};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Tunables.
+#[derive(Clone, Debug)]
+pub struct BrokerOptions {
+    /// Mode of the control and data sockets.
+    pub socket_mode: u32,
+    /// Timeout of broker → member transactions.
+    pub request_timeout: Duration,
+    /// Timeout for a member to complete the handshake.
+    pub handshake_timeout: Duration,
+    /// How long an unused ticket stays valid.
+    pub ticket_lifetime: Duration,
+    /// Single round trip `direct` setup (spec §3.3).
+    pub single_round_trip: bool,
+    pub link: ControlLinkConfig,
+}
+
+impl Default for BrokerOptions {
+    fn default() -> Self {
+        BrokerOptions {
+            socket_mode: 0o600,
+            request_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
+            ticket_lifetime: Duration::from_secs(30),
+            single_round_trip: false,
+            link: ControlLinkConfig::default(),
+        }
+    }
+}
+
+/// Broker events.
+#[derive(Clone, Debug)]
+pub enum BrokerEvent {
+    MemberJoined(MemberInfo),
+    MemberLeft(MemberInfo),
+    ServicesChanged(MemberInfo),
+}
+
+enum BrokerSocket {
+    Path(PathBuf),
+    Listener(std::os::unix::net::UnixListener),
+}
+
+/// Builds and starts a [`Broker`].
+pub struct BrokerBuilder {
+    socket: BrokerSocket,
+    data_path: Option<PathBuf>,
+    listen_dir: Option<PathBuf>,
+    policy: Arc<dyn BrokerPolicy>,
+    providers: Vec<Arc<dyn SchemeProvider>>,
+    broker_id: Option<NodeID>,
+    options: BrokerOptions,
+}
+
+impl BrokerBuilder {
+    /// Broker listening on the AF_UNIX path `socket`. By default the data socket is
+    /// `<socket stem>-data.sock` and the listen directory `<socket stem>-listen` next to it.
+    pub fn new(socket: impl Into<PathBuf>) -> BrokerBuilder {
+        Self::with_socket(BrokerSocket::Path(socket.into()))
+    }
+
+    /// Broker on a pre-bound listener (socket activation, inherited listeners). The data path and
+    /// listen directory default to locations next to the listener's path.
+    pub fn with_listener(l: std::os::unix::net::UnixListener) -> BrokerBuilder {
+        Self::with_socket(BrokerSocket::Listener(l))
+    }
+
+    fn with_socket(socket: BrokerSocket) -> BrokerBuilder {
+        BrokerBuilder {
+            socket,
+            data_path: None,
+            listen_dir: None,
+            policy: Arc::new(DefaultPolicy::default()),
+            providers: Vec::new(),
+            broker_id: None,
+            options: BrokerOptions::default(),
+        }
+    }
+
+    pub fn data_path(mut self, p: impl Into<PathBuf>) -> Self {
+        self.data_path = Some(p.into());
+        self
+    }
+    pub fn listen_dir(mut self, p: impl Into<PathBuf>) -> Self {
+        self.listen_dir = Some(p.into());
+        self
+    }
+    pub fn policy(mut self, p: Arc<dyn BrokerPolicy>) -> Self {
+        self.policy = p;
+        self
+    }
+    pub fn provider(mut self, p: Arc<dyn SchemeProvider>) -> Self {
+        self.providers.push(p);
+        self
+    }
+    pub fn broker_id(mut self, id: NodeID) -> Self {
+        self.broker_id = Some(id);
+        self
+    }
+    pub fn options(mut self, o: BrokerOptions) -> Self {
+        self.options = o;
+        self
+    }
+
+    /// Bind the sockets and start serving on the current tokio runtime.
+    pub async fn start(self) -> RRResult<Broker> {
+        let mode = self.options.socket_mode;
+        let (control, control_path) = match self.socket {
+            BrokerSocket::Path(p) => (bind_socket(&p, mode).await?, Some(p)),
+            BrokerSocket::Listener(l) => {
+                let path = l.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
+                l.set_nonblocking(true)?;
+                (UnixListener::from_std(l)?, path)
+            }
+        };
+        let base = control_path.clone().ok_or_else(|| {
+            RRError::invalid_argument("data_path and listen_dir are required for unnamed listeners")
+        });
+        let stem = |suffix: &str| -> RRResult<PathBuf> {
+            let b = base.clone()?;
+            let name = b.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            Ok(b.with_file_name(format!("{name}{suffix}")))
+        };
+        let data_path = match self.data_path {
+            Some(p) => p,
+            None => stem("-data.sock")?,
+        };
+        let listen_dir = match self.listen_dir {
+            Some(p) => p,
+            None => stem("-listen")?,
+        };
+        std::fs::create_dir_all(&listen_dir)?;
+        std::fs::set_permissions(&listen_dir, std::fs::Permissions::from_mode(0o700))?;
+        let data = bind_socket(&data_path, mode).await?;
+        let (events, _) = broadcast::channel(256);
+        let inner = Arc::new_cyclic(|w| Inner {
+            self_weak: w.clone(),
+            broker_id: self.broker_id.unwrap_or_else(NodeID::new_random),
+            control_path,
+            data_path,
+            listen_dir,
+            policy: self.policy,
+            providers: self.providers,
+            options: self.options,
+            state: Mutex::new(State::default()),
+            events,
+            closed: CancellationToken::new(),
+            proxied_bytes: AtomicU64::new(0),
+        });
+        tokio::spawn(control_accept_loop(Arc::downgrade(&inner), control, inner.closed.clone()));
+        tokio::spawn(data_accept_loop(Arc::downgrade(&inner), data, inner.closed.clone()));
+        tokio::spawn(ticket_reaper(Arc::downgrade(&inner), inner.closed.clone()));
+        Ok(Broker(inner))
+    }
+}
+
+async fn bind_socket(p: &Path, mode: u32) -> RRResult<UnixListener> {
+    if p.as_os_str().len() > 107 {
+        return Err(RRError::system_resource(format!("Socket path {} is too long", p.display())));
+    }
+    if p.exists() {
+        // Stale socket from a crashed broker, or a live one?
+        if UnixStream::connect(p).await.is_ok() {
+            return Err(RRError::system_resource(format!("A broker is already listening on {}", p.display())));
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(d) = p.parent() {
+        if !d.as_os_str().is_empty() {
+            std::fs::create_dir_all(d)?;
+        }
+    }
+    let l = UnixListener::bind(p)?;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+    Ok(l)
+}
+
+/// A running broker. Cheap to clone.
+#[derive(Clone)]
+pub struct Broker(Arc<Inner>);
+
+struct Inner {
+    self_weak: Weak<Inner>,
+    broker_id: NodeID,
+    control_path: Option<PathBuf>,
+    data_path: PathBuf,
+    listen_dir: PathBuf,
+    policy: Arc<dyn BrokerPolicy>,
+    providers: Vec<Arc<dyn SchemeProvider>>,
+    options: BrokerOptions,
+    state: Mutex<State>,
+    events: broadcast::Sender<BrokerEvent>,
+    closed: CancellationToken,
+    proxied_bytes: AtomicU64,
+}
+
+#[derive(Default)]
+struct State {
+    next_member: u64,
+    members: HashMap<u64, Arc<Member>>,
+    next_conn: u32,
+    conns: HashMap<u32, ConnRecord>,
+    tickets: Vec<TicketSlot>,
+}
+
+struct ConnRecord {
+    requester: u64,
+    target: Option<u64>,
+    cancel: CancellationToken,
+}
+
+struct TicketSlot {
+    ticket: Vec<u8>,
+    expires: Instant,
+    kind: SlotKind,
+}
+
+enum SlotKind {
+    Pair { pair: Arc<ProxyPair>, side_a: bool },
+    Takeover { conn_id: u32, sink: oneshot::Sender<TakeoverStream> },
+    Incoming { sink: oneshot::Sender<UnixStream> },
+}
+
+struct ProxyPair {
+    conn_id: u32,
+    cancel: CancellationToken,
+    slots: Mutex<(Option<UnixStream>, Option<UnixStream>)>,
+}
+
+struct Member {
+    id: u64,
+    broker: Weak<Inner>,
+    info: Mutex<MemberInfo>,
+    link: OnceLock<Arc<ControlLink>>,
+}
+
+impl Member {
+    fn info(&self) -> MemberInfo {
+        self.info.lock().unwrap().clone()
+    }
+    fn link(&self) -> RRResult<Arc<ControlLink>> {
+        self.link
+            .get()
+            .cloned()
+            .filter(|l| !l.is_closed())
+            .ok_or_else(|| RRError::connection("Member disconnected"))
+    }
+}
+
+#[async_trait]
+impl ControlHandler for Member {
+    async fn handle_request(&self, _link: Arc<ControlLink>, req: MessageEntry) -> RRResult<Vec<MessageElement>> {
+        let b = self.broker.upgrade().ok_or_else(|| RRError::connection("Broker closed"))?;
+        let me = b
+            .state
+            .lock()
+            .unwrap()
+            .members
+            .get(&self.id)
+            .cloned()
+            .ok_or_else(|| RRError::connection("Member removed"))?;
+        b.handle_member_request(&me, req).await
+    }
+
+    fn link_closed(&self, _link: &Arc<ControlLink>) {
+        if let Some(b) = self.broker.upgrade() {
+            b.remove_member(self.id);
+        }
+    }
+}
+
+fn attestation_elements(a: &Attestation, out: &mut Vec<MessageElement>) {
+    if let Some(id) = a.nodeid {
+        out.push(string_el("peer_nodeid", &id.to_string()));
+    }
+    if let Some(n) = &a.nodename {
+        out.push(string_el("peer_nodename", n));
+    }
+    if let Some(u) = &a.username {
+        out.push(string_el("peer_username", u));
+    }
+    out.push(u32_el("verified", a.verified as u32));
+    if !a.attrs.is_empty() {
+        out.push(string_map_el("attrs", &a.attrs));
+    }
+}
+
+fn valid_nodename(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphabetic())
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '.' || x == '-')
+}
+
+fn uuid_str(id: NodeID) -> String {
+    id.to_string_no_braces()
+}
+
+impl Inner {
+    fn member(&self, id: u64) -> Option<Arc<Member>> {
+        self.state.lock().unwrap().members.get(&id).cloned()
+    }
+
+    fn provider_for(&self, scheme: &str) -> Option<Arc<dyn SchemeProvider>> {
+        self.providers
+            .iter()
+            .find(|p| p.schemes().iter().any(|s| s == scheme))
+            .cloned()
+    }
+
+    fn new_conn(&self, requester: u64, target: Option<u64>) -> (u32, CancellationToken) {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            st.next_conn = st.next_conn.wrapping_add(1);
+            let id = st.next_conn;
+            if id != 0 && !st.conns.contains_key(&id) {
+                let cancel = self.closed.child_token();
+                st.conns.insert(
+                    id,
+                    ConnRecord {
+                        requester,
+                        target,
+                        cancel: cancel.clone(),
+                    },
+                );
+                return (id, cancel);
+            }
+        }
+    }
+
+    fn drop_conn(&self, id: u32) {
+        if let Some(c) = self.state.lock().unwrap().conns.remove(&id) {
+            c.cancel.cancel();
+        }
+    }
+
+    fn add_ticket(&self, ticket: Vec<u8>, kind: SlotKind) {
+        let expires = Instant::now() + self.options.ticket_lifetime;
+        self.state
+            .lock()
+            .unwrap()
+            .tickets
+            .push(TicketSlot { ticket, expires, kind });
+    }
+
+    /// Remove and return the slot for `t`. Compares every outstanding ticket in constant time.
+    fn take_ticket(&self, t: &[u8]) -> Result<SlotKind, u16> {
+        let mut st = self.state.lock().unwrap();
+        let mut found = None;
+        for (i, s) in st.tickets.iter().enumerate() {
+            if constant_time_eq(&s.ticket, t) {
+                found = Some(i);
+            }
+        }
+        let Some(i) = found else {
+            return Err(status::BAD_TICKET);
+        };
+        let s = st.tickets.swap_remove(i);
+        if s.expires < Instant::now() {
+            return Err(status::EXPIRED);
+        }
+        Ok(s.kind)
+    }
+
+    fn emit(&self, e: BrokerEvent) {
+        let _ = self.events.send(e);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Members
+
+    async fn accept_member(self: &Arc<Self>, mut s: UnixStream, inherited: bool) -> RRResult<u64> {
+        let peer = s.peer_cred().ok().map(|c| PeerCred {
+            uid: c.uid(),
+            gid: c.gid(),
+            pid: c.pid(),
+        });
+        let req = broker_read_handshake(&mut s, self.options.handshake_timeout).await?;
+        let r = self.join(&req, peer, inherited).await;
+        let member_id = match &r {
+            Ok((m, _)) => m.info().nodeid,
+            Err(_) => NodeID::ANY,
+        };
+        let resp = r.as_ref().map(|(_, resp)| resp.clone()).map_err(|e| e.clone());
+        let msg = ManagedConnectResponse::to_message(&resp, self.broker_id, member_id);
+        let (m, _) = match r {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::info!("Broker refused member: {e}");
+                let _ = write_frame(&mut s, &msg).await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = write_frame(&mut s, &msg).await {
+            self.remove_member(m.id);
+            return Err(e);
+        }
+        let info = m.info();
+        let h: Arc<dyn ControlHandler> = m.clone();
+        let link = ControlLink::start(
+            s,
+            Arc::downgrade(&h),
+            self.broker_id,
+            String::new(),
+            info.nodeid,
+            self.options.link.clone(),
+        );
+        let _ = m.link.set(link.clone());
+        if self.closed.is_cancelled() {
+            link.close();
+        }
+        tracing::debug!("Broker member {} joined as {} ({})", m.id, info.nodeid, info.nodename);
+        self.emit(BrokerEvent::MemberJoined(info));
+        Ok(m.id)
+    }
+
+    async fn join(
+        self: &Arc<Self>,
+        req: &ManagedConnectRequest,
+        peer: Option<PeerCred>,
+        inherited: bool,
+    ) -> RRResult<(Arc<Member>, ManagedConnectResponse)> {
+        if req.version != CONTROL_VERSION {
+            return Err(RRError::protocol("Unsupported version"));
+        }
+        if req.schemes.is_empty() {
+            return Err(RRError::invalid_argument("No schemes requested"));
+        }
+        for s in &req.schemes {
+            if !is_valid_scheme(s) || is_reserved_scheme(s) {
+                return Err(RRError::invalid_argument(format!("Invalid or reserved scheme \"{s}\"")));
+            }
+        }
+        if !req.is_client() && !req.is_server() {
+            return Err(RRError::invalid_argument("Invalid role"));
+        }
+        let join = MemberJoinInfo {
+            request: req.clone(),
+            peer,
+            inherited,
+        };
+        let grant = self.policy.authenticate(&join).await?;
+        let schemes: Vec<String> = grant
+            .schemes
+            .iter()
+            .filter(|s| req.schemes.contains(s))
+            .cloned()
+            .collect();
+        if schemes.is_empty() {
+            return Err(RRError::permission_denied("No requested scheme was accepted"));
+        }
+        // A member keeps its own identity; otherwise it gets the requested or assigned one.
+        // The response reports the registered identity for whatever the header lacked.
+        let nodeid = if !req.sender_node_id.is_any() {
+            req.sender_node_id
+        } else if let Some(s) = &req.nodeid {
+            s.parse::<NodeID>()?
+        } else {
+            grant.assign_nodeid.unwrap_or_else(NodeID::new_random)
+        };
+        let assigned_id = req.sender_node_id.is_any().then_some(nodeid);
+        let nodename = if !req.sender_node_name.is_empty() {
+            req.sender_node_name.clone()
+        } else if let Some(n) = &req.nodename {
+            n.clone()
+        } else if let Some(n) = &grant.assign_nodename {
+            n.clone()
+        } else {
+            String::new()
+        };
+        let assigned_name = (req.sender_node_name.is_empty() && !nodename.is_empty()).then(|| nodename.clone());
+        if nodeid.is_any() {
+            return Err(RRError::invalid_argument("Invalid NodeID"));
+        }
+        if !nodename.is_empty() && !valid_nodename(&nodename) {
+            return Err(RRError::invalid_argument(format!("\"{nodename}\" is an invalid NodeName")));
+        }
+        let info = MemberInfo {
+            id: 0,
+            nodeid,
+            nodename: nodename.clone(),
+            schemes: schemes.clone(),
+            role_client: req.is_client(),
+            role_server: req.is_server(),
+            can_listen: req.has_capability(capabilities::CAN_LISTEN),
+            peer,
+            pid: req.pid,
+            inherited,
+            principal: grant.principal.clone(),
+            attrs: grant.attrs.clone(),
+            service_nonce: String::new(),
+            exclusive: grant.exclusive,
+        };
+        let m = {
+            let mut st = self.state.lock().unwrap();
+            for o in st.members.values() {
+                let oi = o.info.lock().unwrap();
+                if oi.nodeid == nodeid {
+                    return Err(RRError::node_id_in_use(&nodeid.to_string()));
+                }
+                if !nodename.is_empty() && oi.nodename == nodename {
+                    return Err(RRError::node_name_in_use(&nodename));
+                }
+            }
+            st.next_member += 1;
+            let id = st.next_member;
+            let m = Arc::new(Member {
+                id,
+                broker: self.self_weak.clone(),
+                info: Mutex::new(MemberInfo { id, ..info }),
+                link: OnceLock::new(),
+            });
+            st.members.insert(id, m.clone());
+            m
+        };
+        let mut flags = Vec::new();
+        if grant.exclusive {
+            flags.push(robotraconteur_managed_proto::flags::EXCLUSIVE.to_string());
+        }
+        if grant.close_direct_on_broker_loss {
+            flags.push(robotraconteur_managed_proto::flags::CLOSE_DIRECT_ON_BROKER_LOSS.to_string());
+        }
+        let resp = ManagedConnectResponse {
+            version: CONTROL_VERSION,
+            schemes,
+            nodeid: assigned_id.map(|i| i.to_string()),
+            nodename: assigned_name,
+            data_address: Some(self.data_path.to_string_lossy().to_string()),
+            listen_dir: Some(self.listen_dir.to_string_lossy().to_string()),
+            flags,
+            broker_id: self.broker_id,
+        };
+        Ok((m, resp))
+    }
+
+    fn remove_member(&self, id: u64) {
+        let m = {
+            let mut st = self.state.lock().unwrap();
+            let Some(m) = st.members.remove(&id) else { return };
+            // Forget connection records whose parties are both gone. Proxied streams keep their
+            // own cancel token and end on their own.
+            let live: Vec<u64> = st.members.keys().copied().collect();
+            st.conns
+                .retain(|_, c| live.contains(&c.requester) || c.target.map(|t| live.contains(&t)).unwrap_or(false));
+            m
+        };
+        if let Some(l) = m.link.get() {
+            l.close();
+        }
+        let info = m.info();
+        tracing::debug!("Broker member {} left", info.id);
+        self.emit(BrokerEvent::MemberLeft(info));
+    }
+
+    async fn handle_member_request(self: &Arc<Self>, m: &Arc<Member>, req: MessageEntry) -> RRResult<Vec<MessageElement>> {
+        match req.member_name.as_str() {
+            ops::SERVICES_CHANGED => {
+                let info = {
+                    let mut i = m.info.lock().unwrap();
+                    i.service_nonce = get_string(&req, "service_nonce");
+                    i.clone()
+                };
+                self.emit(BrokerEvent::ServicesChanged(info));
+                Ok(Vec::new())
+            }
+            ops::QUERY_NODES => self.query_nodes(m, &req).await,
+            ops::REQUEST_TRANSPORT_CONNECTION => self.request_connection(m, &req).await,
+            _ => Err(RRError::member_not_found("Unknown ManagedNodeControl operation")),
+        }
+    }
+
+    async fn query_nodes(self: &Arc<Self>, m: &Arc<Member>, req: &MessageEntry) -> RRResult<Vec<MessageElement>> {
+        let me = m.info();
+        let schemes: Vec<String> = get_string_list(req, "schemes")
+            .into_iter()
+            .filter(|s| me.schemes.contains(s))
+            .collect();
+        let mut rows: Vec<DirectoryEntry> = Vec::new();
+        let broker = Broker(self.clone());
+        for s in &schemes {
+            if let Some(p) = self.provider_for(s) {
+                rows.extend(p.query_nodes(&broker, &me, s).await);
+                continue;
+            }
+            let members: Vec<MemberInfo> = self.state.lock().unwrap().members.values().map(|x| x.info()).collect();
+            for o in members {
+                if o.id == me.id || !o.role_server || !o.schemes.contains(s) || !self.policy.can_discover(&me, &o) {
+                    continue;
+                }
+                rows.push(DirectoryEntry {
+                    nodeid: o.nodeid,
+                    nodename: o.nodename.clone(),
+                    url: format!("{s}:///?nodeid={}", uuid_str(o.nodeid)),
+                    service_nonce: o.service_nonce.clone(),
+                });
+            }
+        }
+        let col = |f: &dyn Fn(&DirectoryEntry) -> String| rows.iter().map(f).collect::<Vec<String>>();
+        Ok(vec![
+            string_list_el("nodeids", &col(&|r| r.nodeid.to_string())),
+            string_list_el("nodenames", &col(&|r| r.nodename.clone())),
+            string_list_el("urls", &col(&|r| r.url.clone())),
+            string_list_el("service_nonces", &col(&|r| r.service_nonce.clone())),
+        ])
+    }
+
+    fn find_target(&self, me: &MemberInfo, url: &ParsedConnectionUrl) -> RRResult<Arc<Member>> {
+        let st = self.state.lock().unwrap();
+        let mut ids: Vec<&u64> = st.members.keys().collect();
+        ids.sort();
+        for id in ids {
+            let o = &st.members[id];
+            let i = o.info.lock().unwrap();
+            if i.id == me.id || !i.role_server || !i.schemes.contains(&url.scheme) {
+                continue;
+            }
+            if !url.nodeid.is_any() && i.nodeid != url.nodeid {
+                continue;
+            }
+            if !url.nodename.is_empty() && i.nodename != url.nodename {
+                continue;
+            }
+            if !self.policy.can_discover(me, &i) {
+                continue;
+            }
+            return Ok(o.clone());
+        }
+        Err(RRError::node_not_found("Node not found"))
+    }
+
+    async fn request_connection(self: &Arc<Self>, a: &Arc<Member>, req: &MessageEntry) -> RRResult<Vec<MessageElement>> {
+        let url_s = get_string(req, "url");
+        let prefer_broker = get_string(req, "prefer") == modes::BROKER;
+        let url = parse_connection_url(&url_s)?;
+        let ai = a.info();
+        if !ai.role_client {
+            return Err(RRError::permission_denied("Member is not a client"));
+        }
+        if !ai.schemes.contains(&url.scheme) {
+            return Err(RRError::permission_denied(format!("Scheme \"{}\" not granted to member", url.scheme)));
+        }
+
+        let b = match self.provider_for(&url.scheme) {
+            Some(p) => match p.resolve(&Broker(self.clone()), &ai, &url).await? {
+                Resolution::Member(id) => self.member(id).ok_or_else(|| RRError::node_not_found("Node not found"))?,
+                Resolution::Takeover { peer, sink } => {
+                    let (conn_id, _) = self.new_conn(ai.id, None);
+                    let t = new_ticket_bytes(MIN_TICKET_LEN);
+                    self.add_ticket(t.clone(), SlotKind::Takeover { conn_id, sink });
+                    let mut ret = vec![
+                        string_el("mode", modes::BROKER),
+                        string_el("address", &self.data_path.to_string_lossy()),
+                        string_el("ticket", &encode_ticket(&t)),
+                        u32_el("connection_id", conn_id),
+                    ];
+                    attestation_elements(&peer, &mut ret);
+                    return Ok(ret);
+                }
+            },
+            None => self.find_target(&ai, &url)?,
+        };
+        let bi = b.info();
+        self.policy.authorize_connection(&ai, &bi, &url).await?;
+        let mut mode = self.policy.choose_mode(&ai, &bi);
+        if prefer_broker || !bi.can_listen {
+            mode = Mode::Broker;
+        }
+        let blink = b.link()?;
+        let (conn_id, cancel) = self.new_conn(ai.id, Some(bi.id));
+
+        let mut inc = vec![
+            string_el("mode", mode.as_str()),
+            u32_el("connection_id", conn_id),
+            string_el("url", &url_s),
+        ];
+        attestation_elements(&self.policy.attest(&ai, &bi), &mut inc);
+        let mut ret = vec![string_el("mode", mode.as_str()), u32_el("connection_id", conn_id)];
+        attestation_elements(&self.policy.attest(&bi, &ai), &mut ret);
+        let timeout = self.options.request_timeout;
+
+        match mode {
+            Mode::Broker => {
+                let ta = new_ticket_bytes(MIN_TICKET_LEN);
+                let tb = new_ticket_bytes(MIN_TICKET_LEN);
+                let pair = Arc::new(ProxyPair {
+                    conn_id,
+                    cancel,
+                    slots: Mutex::new((None, None)),
+                });
+                self.add_ticket(ta.clone(), SlotKind::Pair { pair: pair.clone(), side_a: true });
+                self.add_ticket(tb.clone(), SlotKind::Pair { pair, side_a: false });
+                let data = self.data_path.to_string_lossy().to_string();
+                inc.push(string_el("ticket", &encode_ticket(&tb)));
+                inc.push(string_el("address", &data));
+                ret.push(string_el("ticket", &encode_ticket(&ta)));
+                ret.push(string_el("address", &data));
+                if let Err(e) = blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+                    self.drop_conn(conn_id);
+                    return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
+                }
+                Ok(ret)
+            }
+            Mode::Direct => {
+                let t = encode_ticket(&new_ticket_bytes(MIN_TICKET_LEN));
+                inc.push(string_el("ticket", &t));
+                inc.push(string_el("listen_dir", &self.listen_dir.to_string_lossy()));
+                ret.push(string_el("ticket", &t));
+                if self.options.single_round_trip {
+                    let name = format!("{}.sock", random_name(16));
+                    inc.push(string_el("listen_name", &name));
+                    ret.push(string_el("address", &self.listen_dir.join(&name).to_string_lossy()));
+                    tokio::spawn(async move {
+                        if let Err(e) = blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+                            tracing::debug!("Direct incoming request failed: {e}");
+                        }
+                    });
+                    return Ok(ret);
+                }
+                let r = match blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.drop_conn(conn_id);
+                        return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
+                    }
+                };
+                let addr = get_string(&r, "address");
+                if !Path::new(&addr).starts_with(&self.listen_dir) {
+                    self.drop_conn(conn_id);
+                    return Err(RRError::connection("Target listened outside the broker listen directory"));
+                }
+                ret.push(string_el("address", &addr));
+                Ok(ret)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Data path
+
+    async fn handle_data(self: Arc<Self>, mut s: UnixStream) {
+        let t = match server_read_preface(&mut s, Duration::from_secs(5)).await {
+            Ok(PrefaceRead::Ticket(t)) => t,
+            Ok(PrefaceRead::Reject(st)) => {
+                let _ = server_write_preface_reply(&mut s, st).await;
+                return;
+            }
+            Err(_) => return,
+        };
+        let slot = match self.take_ticket(&t) {
+            Ok(k) => k,
+            Err(st) => {
+                let _ = server_write_preface_reply(&mut s, st).await;
+                return;
+            }
+        };
+        if server_write_preface_reply(&mut s, status::OK).await.is_err() {
+            return;
+        }
+        match slot {
+            SlotKind::Pair { pair, side_a } => {
+                let both = {
+                    let mut g = pair.slots.lock().unwrap();
+                    if side_a {
+                        g.0 = Some(s);
+                    } else {
+                        g.1 = Some(s);
+                    }
+                    if g.0.is_some() && g.1.is_some() {
+                        Some((g.0.take().unwrap(), g.1.take().unwrap()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((x, y)) = both {
+                    let me = self.clone();
+                    let conn_id = pair.conn_id;
+                    let cancel = pair.cancel.clone();
+                    tokio::spawn(async move {
+                        pump(x, y, cancel, &me.proxied_bytes).await;
+                        me.state.lock().unwrap().conns.remove(&conn_id);
+                    });
+                }
+            }
+            SlotKind::Takeover { conn_id, sink } => {
+                let _ = sink.send(TakeoverStream { stream: s, connection_id: conn_id });
+            }
+            SlotKind::Incoming { sink } => {
+                let _ = sink.send(s);
+            }
+        }
+    }
+
+    fn close(&self) {
+        if self.closed.is_cancelled() {
+            return;
+        }
+        self.closed.cancel();
+        let members: Vec<Arc<Member>> = {
+            let mut st = self.state.lock().unwrap();
+            st.tickets.clear();
+            st.conns.clear();
+            st.members.values().cloned().collect()
+        };
+        for m in members {
+            if let Some(l) = m.link.get() {
+                l.close();
+            }
+        }
+        if let Some(p) = &self.control_path {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(&self.data_path);
+    }
+}
+
+async fn pipe_one(
+    mut r: tokio::net::unix::OwnedReadHalf,
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    counter: &AtomicU64,
+) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            let _ = w.shutdown().await;
+            return Ok(());
+        }
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+        w.write_all(&buf[..n]).await?;
+    }
+}
+
+/// Pipe bytes both ways until both directions end, either side fails, or `cancel` fires.
+async fn pump(a: UnixStream, b: UnixStream, cancel: CancellationToken, counter: &AtomicU64) {
+    let (ar, aw) = a.into_split();
+    let (br, bw) = b.into_split();
+    let ab = pipe_one(ar, bw, counter);
+    let ba = pipe_one(br, aw, counter);
+    tokio::select! {
+        _ = futures::future::try_join(ab, ba) => {}
+        _ = cancel.cancelled() => {}
+    }
+}
+
+async fn control_accept_loop(w: Weak<Inner>, l: UnixListener, closed: CancellationToken) {
+    loop {
+        let s = tokio::select! {
+            r = l.accept() => match r { Ok((s, _)) => s, Err(e) => { tracing::warn!("Broker accept failed: {e}"); tokio::time::sleep(Duration::from_millis(100)).await; continue } },
+            _ = closed.cancelled() => return,
+        };
+        let Some(b) = w.upgrade() else { return };
+        tokio::spawn(async move {
+            let _ = b.accept_member(s, false).await;
+        });
+    }
+}
+
+async fn data_accept_loop(w: Weak<Inner>, l: UnixListener, closed: CancellationToken) {
+    loop {
+        let s = tokio::select! {
+            r = l.accept() => match r { Ok((s, _)) => s, Err(e) => { tracing::warn!("Broker data accept failed: {e}"); tokio::time::sleep(Duration::from_millis(100)).await; continue } },
+            _ = closed.cancelled() => return,
+        };
+        let Some(b) = w.upgrade() else { return };
+        tokio::spawn(b.handle_data(s));
+    }
+}
+
+async fn ticket_reaper(w: Weak<Inner>, closed: CancellationToken) {
+    let mut iv = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = iv.tick() => {}
+            _ = closed.cancelled() => return,
+        }
+        let Some(b) = w.upgrade() else { return };
+        let now = Instant::now();
+        let expired: Vec<TicketSlot> = {
+            let mut st = b.state.lock().unwrap();
+            let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut st.tickets).into_iter().partition(|t| t.expires >= now);
+            st.tickets = keep;
+            gone
+        };
+        for t in expired {
+            if let SlotKind::Pair { pair, .. } = t.kind {
+                b.drop_conn(pair.conn_id);
+            }
+        }
+    }
+}
+
+impl Broker {
+    pub fn broker_id(&self) -> NodeID {
+        self.0.broker_id
+    }
+    /// Control socket path, if the broker has one.
+    pub fn control_path(&self) -> Option<&Path> {
+        self.0.control_path.as_deref()
+    }
+    pub fn data_path(&self) -> &Path {
+        &self.0.data_path
+    }
+    pub fn listen_dir(&self) -> &Path {
+        &self.0.listen_dir
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.is_cancelled()
+    }
+    /// Total bytes piped in `broker` mode.
+    pub fn proxied_bytes(&self) -> u64 {
+        self.0.proxied_bytes.load(Ordering::Relaxed)
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<BrokerEvent> {
+        self.0.events.subscribe()
+    }
+    pub fn members(&self) -> Vec<MemberInfo> {
+        let st = self.0.state.lock().unwrap();
+        let mut v: Vec<MemberInfo> = st.members.values().map(|m| m.info()).collect();
+        v.sort_by_key(|m| m.id);
+        v
+    }
+    pub fn member(&self, id: u64) -> Option<MemberInfo> {
+        self.0.member(id).map(|m| m.info())
+    }
+    pub fn find_member_by_name(&self, name: &str) -> Option<MemberInfo> {
+        self.members().into_iter().find(|m| m.nodename == name)
+    }
+    pub fn find_member_by_id(&self, id: NodeID) -> Option<MemberInfo> {
+        self.members().into_iter().find(|m| m.nodeid == id)
+    }
+    /// Number of tracked connections (proxied, pending and direct records).
+    pub fn connection_count(&self) -> usize {
+        self.0.state.lock().unwrap().conns.len()
+    }
+
+    /// Attach a member on an already connected socket the broker trusts (e.g. a socketpair end
+    /// handed to a child process). Returns the member id once the handshake completes.
+    pub async fn attach_inherited(&self, s: UnixStream) -> RRResult<u64> {
+        self.0.accept_member(s, true).await
+    }
+
+    /// Pull a member's service index (`GetLocalNodeServices`). Returns the raw response entry
+    /// with the `services` and `service_nonce` elements.
+    pub async fn get_member_services(&self, member: u64, scheme: Option<&str>) -> RRResult<MessageEntry> {
+        let m = self.0.member(member).ok_or_else(|| RRError::node_not_found("No such member"))?;
+        let mut els = Vec::new();
+        if let Some(s) = scheme {
+            els.push(string_el("scheme", s));
+        }
+        m.link()?
+            .transaction(ops::GET_LOCAL_NODE_SERVICES, els, self.0.options.request_timeout)
+            .await
+    }
+
+    /// Open an incoming connection to a member on behalf of a scheme provider (e.g. a remote
+    /// mesh peer). The member dials back in `broker` mode; the returned stream carries Robot
+    /// Raconteur framing in which the provider's remote side is the client and must send
+    /// `CreateConnection`.
+    pub async fn open_incoming(&self, member: u64, url: &str, peer: &Attestation) -> RRResult<(UnixStream, u32)> {
+        let inner = &self.0;
+        let m = inner.member(member).ok_or_else(|| RRError::node_not_found("No such member"))?;
+        let mi = m.info();
+        if !mi.role_server {
+            return Err(RRError::connection("Member is not a server"));
+        }
+        let link = m.link()?;
+        let (conn_id, _) = inner.new_conn(0, Some(mi.id));
+        let t = new_ticket_bytes(MIN_TICKET_LEN);
+        let (tx, rx) = oneshot::channel();
+        inner.add_ticket(t.clone(), SlotKind::Incoming { sink: tx });
+        let mut inc = vec![
+            string_el("mode", modes::BROKER),
+            u32_el("connection_id", conn_id),
+            string_el("url", url),
+            string_el("ticket", &encode_ticket(&t)),
+            string_el("address", &inner.data_path.to_string_lossy()),
+        ];
+        attestation_elements(peer, &mut inc);
+        let timeout = inner.options.request_timeout;
+        if let Err(e) = link.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+            inner.drop_conn(conn_id);
+            return Err(e);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(s)) => Ok((s, conn_id)),
+            _ => {
+                inner.drop_conn(conn_id);
+                Err(RRError::connection("Member did not dial back"))
+            }
+        }
+    }
+
+    /// Revoke connections: proxied streams are cut and both parties are told to close them
+    /// (`CloseConnections`).
+    pub async fn revoke(&self, conn_ids: &[u32]) {
+        let inner = &self.0;
+        let mut per_member: HashMap<u64, Vec<u32>> = HashMap::new();
+        {
+            let mut st = inner.state.lock().unwrap();
+            for id in conn_ids {
+                if let Some(c) = st.conns.remove(id) {
+                    c.cancel.cancel();
+                    per_member.entry(c.requester).or_default().push(*id);
+                    if let Some(t) = c.target {
+                        per_member.entry(t).or_default().push(*id);
+                    }
+                }
+            }
+        }
+        for (mid, ids) in per_member {
+            if let Some(m) = inner.member(mid) {
+                if let Ok(l) = m.link() {
+                    let _ = l
+                        .transaction(
+                            ops::CLOSE_CONNECTIONS,
+                            vec![u32_array_el("connection_ids", &ids)],
+                            inner.options.request_timeout,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Connection ids in which `member` takes part.
+    pub fn member_connections(&self, member: u64) -> Vec<u32> {
+        let st = self.0.state.lock().unwrap();
+        let mut v: Vec<u32> = st
+            .conns
+            .iter()
+            .filter(|(_, c)| c.requester == member || c.target == Some(member))
+            .map(|(k, _)| *k)
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Disconnect a member's control link.
+    pub fn disconnect_member(&self, member: u64) {
+        self.0.remove_member(member);
+    }
+
+    /// `ROBOTRACONTEUR_MANAGED_BROKERS` entry for this broker's control socket.
+    pub fn env_entry(&self, schemes: &[String], token: Option<&str>) -> Option<String> {
+        let p = self.0.control_path.as_ref()?;
+        Some(
+            BrokerEnvEntry {
+                schemes: schemes.to_vec(),
+                target: BrokerTarget::Path(p.to_string_lossy().to_string()),
+                token: token.map(String::from),
+            }
+            .to_string(),
+        )
+    }
+
+    /// Stop accepting, close every member link and proxied stream, and remove the sockets.
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    /// Launch a child process attached to this broker over an inherited socketpair
+    /// (`fd:<N>` entry appended to `ROBOTRACONTEUR_MANAGED_BROKERS`). The child is trusted.
+    #[cfg(feature = "spawn")]
+    pub async fn spawn(
+        &self,
+        cmd: &mut tokio::process::Command,
+        schemes: &[String],
+    ) -> RRResult<tokio::process::Child> {
+        use std::os::fd::AsRawFd;
+        let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+        let fd = child.as_raw_fd();
+        let entry = BrokerEnvEntry {
+            schemes: schemes.to_vec(),
+            target: BrokerTarget::Fd(fd),
+            token: None,
+        }
+        .to_string();
+        let env = match std::env::var(BROKERS_ENV_VAR) {
+            Ok(v) if !v.trim().is_empty() => format!("{v};{entry}"),
+            _ => entry,
+        };
+        cmd.env(BROKERS_ENV_VAR, env);
+        // SAFETY: only async-signal-safe fcntl calls between fork and exec
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let proc = cmd.spawn()?;
+        drop(child);
+        parent.set_nonblocking(true)?;
+        let s = UnixStream::from_std(parent)?;
+        let inner = self.0.clone();
+        tokio::spawn(async move {
+            if let Err(e) = inner.accept_member(s, true).await {
+                tracing::info!("Spawned member failed to attach: {e}");
+            }
+        });
+        Ok(proc)
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+

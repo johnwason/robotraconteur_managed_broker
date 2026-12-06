@@ -1,0 +1,65 @@
+# robotraconteur-broker
+
+Rust implementation of the Robot Raconteur **ManagedTransport** broker and a Rust member.
+The protocol is specified in `../managed_transport_spec.md` (target: `robotraconteur_standards/draft/managed_transport.md`).
+The C++ reference member is `RobotRaconteur::ManagedTransport` in RobotRaconteurCore.
+
+| Crate | Contents |
+|---|---|
+| `crates/managed-proto` (`robotraconteur-managed-proto`) | Wire protocol shared by broker and member: tickets, preface, `ManagedConnect` handshake, `ControlLink` (transactions, heartbeats), env var parsing |
+| `crates/broker` (`robotraconteur-broker`) | Embeddable broker library: `BrokerBuilder` → `Broker`, `trait BrokerPolicy` (+ `DefaultPolicy`: same uid + token), `trait SchemeProvider` (takeover streams, `open_incoming`, directory entries), events, revocation, `spawn` (feature) |
+| `crates/broker-cli` (`robotraconteur-broker-cli`, binary `robotraconteur-broker`) | Standalone broker: CLI + TOML config, `[[spawn]]` members, trailing `-- command`, `--exit-with-parent` |
+| `crates/managed` (`robotraconteur-managed`) | ManagedTransport member for the Rust node. Uses only the public API of the `robotraconteur` crate; intended to move into it as `transport/managed.rs` |
+
+Depends on `~/scratch/rr_rust/robotraconteur_rust/crates/robotraconteur` by path (read-only).
+
+## Build and test (podman, no network)
+
+```
+./podman-cargo.sh "cargo test --workspace"
+./podman-cargo.sh "cargo build --workspace --examples"
+```
+
+`podman-cargo.sh` mounts this directory and rr_rust (read-only) into `rr-rust-dev`, keeps the crate
+cache in `.cargo-home` and builds with `-j2`. `NET=1 ./podman-cargo.sh "cargo fetch"` is the only
+step that needs the network.
+
+C++ interop (C++ ⇄ Rust broker ⇄ Rust members, direct and broker mode), after building the
+C++ test `robotraconteur_test_managed_transport` in `../build-mt`:
+
+```
+podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-quic-dev \
+    bash /work/robotraconteur-broker/scripts/interop-cxx.sh
+```
+
+## Using the broker
+
+```
+robotraconteur-broker --socket $XDG_RUNTIME_DIR/app/broker.sock --scheme rr+workers -- ./main
+```
+
+launches `./main` with `ROBOTRACONTEUR_MANAGED_BROKERS=rr+workers@fd:N`; a C++ program attaches with
+`ManagedTransport::CreateFromEnvironment(node)`, a Rust program with
+`robotraconteur_managed::ManagedTransport::create_from_environment(&node)`.
+Other processes of the same user attach by path (plus `--token` if set).
+
+Embedding:
+
+```rust
+let broker = BrokerBuilder::new(path)
+    .policy(Arc::new(MyPolicy))          // impl BrokerPolicy
+    .provider(Arc::new(MeshProvider))    // impl SchemeProvider, e.g. rr+mesh in racmeshd
+    .start()
+    .await?;
+```
+
+## Status
+
+Done: protocol crate, broker library (direct, broker and single-round-trip modes, attestation,
+revocation, broker loss/reconnect, scheme providers, spawn on inherited sockets), CLI, Rust member,
+Rust tests (full ported service test in both modes), C++ interop.
+
+Not done (plan phase 5 / later): out-of-process scheme providers in the exe, `mgmt-service`,
+C ABI, `fd` mode. The Rust member cannot report attested identity for *inbound* connections through
+`ServerRequestInfo::secure_peer_identity` until it moves into the `robotraconteur` crate (use
+`ManagedTransport::peer_info`).

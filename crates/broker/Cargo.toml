@@ -1,0 +1,28 @@
+[package]
+name = "robotraconteur-broker"
+description = "Embeddable Robot Raconteur ManagedTransport broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["spawn"]
+spawn = []
+
+[dependencies]
+robotraconteur = { workspace = true }
+robotraconteur-managed-proto = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+robotraconteur-managed = { workspace = true }
+robotraconteur-test = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber = { workspace = true }
+tempfile = { workspace = true }

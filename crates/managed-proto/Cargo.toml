@@ -1,0 +1,17 @@
+[package]
+name = "robotraconteur-managed-proto"
+description = "Wire protocol of the Robot Raconteur ManagedTransport (control link, preface, tickets)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+robotraconteur = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }

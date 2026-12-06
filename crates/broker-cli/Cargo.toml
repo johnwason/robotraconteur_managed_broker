@@ -1,0 +1,21 @@
+[package]
+name = "robotraconteur-broker-cli"
+description = "robotraconteur-broker executable: a standalone ManagedTransport broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "robotraconteur-broker"
+path = "src/main.rs"
+
+[dependencies]
+robotraconteur-broker = { workspace = true }
+robotraconteur = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
