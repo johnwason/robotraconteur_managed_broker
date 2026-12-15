@@ -56,9 +56,6 @@ struct Cli {
     /// Accept members of other users (token still required if set)
     #[arg(long)]
     allow_other_users: bool,
-    /// Answer direct requests before the target listens (single round trip)
-    #[arg(long)]
-    single_round_trip: bool,
     /// Assign `<prefix><n>` to members without a node name
     #[arg(long)]
     nodename_prefix: Option<String>,
@@ -91,7 +88,6 @@ struct Config {
     force_broker_mode: Option<bool>,
     attest: Option<bool>,
     allow_other_users: Option<bool>,
-    single_round_trip: Option<bool>,
     nodename_prefix: Option<String>,
     exit_with_parent: Option<bool>,
     socket_mode: Option<String>,
@@ -187,7 +183,6 @@ fn settings(cli: Cli) -> Result<Settings, String> {
     }
     let options = BrokerOptions {
         socket_mode,
-        single_round_trip: cli.single_round_trip || cfg.single_round_trip.unwrap_or(false),
         ..Default::default()
     };
     if (!cli.command.is_empty() || !cfg.spawn.is_empty()) && schemes.is_empty() {

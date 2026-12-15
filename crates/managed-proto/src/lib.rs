@@ -104,20 +104,6 @@ pub fn is_reserved_scheme(s: &str) -> bool {
     RESERVED_SCHEMES.contains(&s)
 }
 
-/// `^[A-Za-z0-9_-]{1,32}\.sock$`
-pub fn is_valid_listen_name(s: &str) -> bool {
-    match s.strip_suffix(".sock") {
-        Some(stem) => {
-            !stem.is_empty()
-                && stem.len() <= 32
-                && stem
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        }
-        None => false,
-    }
-}
-
 /// Lower-case hex encoding of a ticket.
 pub fn encode_ticket(t: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
@@ -276,10 +262,6 @@ mod tests {
         assert!(!is_valid_scheme("Rr+x"));
         assert!(!is_valid_scheme("rr workers"));
         assert!(is_reserved_scheme("rr+tcp"));
-        assert!(is_valid_listen_name("abc_D-9.sock"));
-        assert!(!is_valid_listen_name(".sock"));
-        assert!(!is_valid_listen_name("../x.sock"));
-        assert!(!is_valid_listen_name(&format!("{}.sock", "a".repeat(33))));
     }
 
     #[test]

@@ -660,13 +660,9 @@ impl Inner {
                 let dir = get_opt_string(req, "listen_dir")
                     .or(ci.listen_dir)
                     .ok_or_else(|| RRError::connection("ManagedTransport broker did not supply listen_dir"))?;
-                let name = get_string(req, "listen_name");
-                if !name.is_empty() && !is_valid_listen_name(&name) {
-                    return Err(RRError::protocol("ManagedTransport invalid listen_name"));
-                }
                 let mut tries = 0;
                 let (listener, path) = loop {
-                    let n = if name.is_empty() { format!("{}.sock", random_name(16)) } else { name.clone() };
+                    let n = format!("{}.sock", random_name(16));
                     let path = PathBuf::from(&dir).join(n);
                     if path.as_os_str().len() > 107 {
                         return Err(RRError::system_resource("ManagedTransport listen path exceeds UNIX_PATH_MAX"));
@@ -675,7 +671,7 @@ impl Inner {
                         Ok(l) => break (l, path),
                         Err(e) => {
                             tries += 1;
-                            if tries > 4 || !name.is_empty() {
+                            if tries > 4 {
                                 return Err(e.into());
                             }
                         }

@@ -28,8 +28,6 @@ pub struct BrokerOptions {
     pub handshake_timeout: Duration,
     /// How long an unused ticket stays valid.
     pub ticket_lifetime: Duration,
-    /// Single round trip `direct` setup (spec §3.3).
-    pub single_round_trip: bool,
     pub link: ControlLinkConfig,
 }
 
@@ -40,7 +38,6 @@ impl Default for BrokerOptions {
             request_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
             ticket_lifetime: Duration::from_secs(30),
-            single_round_trip: false,
             link: ControlLinkConfig::default(),
         }
     }
@@ -722,17 +719,6 @@ impl Inner {
                 inc.push(string_el("ticket", &t));
                 inc.push(string_el("listen_dir", &self.listen_dir.to_string_lossy()));
                 ret.push(string_el("ticket", &t));
-                if self.options.single_round_trip {
-                    let name = format!("{}.sock", random_name(16));
-                    inc.push(string_el("listen_name", &name));
-                    ret.push(string_el("address", &self.listen_dir.join(&name).to_string_lossy()));
-                    tokio::spawn(async move {
-                        if let Err(e) = blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
-                            tracing::debug!("Direct incoming request failed: {e}");
-                        }
-                    });
-                    return Ok(ret);
-                }
                 let r = match blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
                     Ok(r) => r,
                     Err(e) => {

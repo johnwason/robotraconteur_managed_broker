@@ -174,25 +174,6 @@ async fn cannot_listen_uses_broker_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn single_round_trip() {
-    let f = broker_with(
-        DefaultPolicy::default(),
-        BrokerOptions {
-            single_round_trip: true,
-            ..Default::default()
-        },
-    )
-    .await;
-    let (_s, _) = server(&f, "managed_server", opts("server")).await;
-    let (c, _) = client(&f).await;
-    for _ in 0..5 {
-        let ctx = ping(&c, "managed_server").await.unwrap();
-        ctx.close().await.ok();
-    }
-    assert_eq!(f.broker.proxied_bytes(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discovery_and_services() {
     let f = broker().await;
     let (s, _) = server(&f, "managed_server", opts("server")).await;

@@ -65,7 +65,7 @@ let broker = BrokerBuilder::new(path)
 
 ## Status
 
-Done: protocol crate, broker library (direct, broker and single-round-trip modes, attestation,
+Done: protocol crate, broker library (direct and broker modes, attestation,
 revocation, broker loss/reconnect, scheme providers, spawn on inherited sockets), CLI, Rust member,
 Rust tests (full ported service test in both modes), C++ interop.
 
