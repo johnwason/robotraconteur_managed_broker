@@ -32,6 +32,16 @@ podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-quic-dev \
     bash /work/robotraconteur-broker/scripts/interop-cxx.sh
 ```
 
+Python, Java and .NET wrappers (Python <-> Python through the broker; Python, Java and .NET
+clients -> Rust test server, direct and broker mode), after a Release build of RR with
+`BUILD_PYTHON3`, `BUILD_JAVA` and `BUILD_NET` in `../build-full`, using the `rr-racmesh-dev`
+image (`../container/Containerfile.dev`: SWIG 4.4.1, JDK, Mono):
+
+```
+podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-racmesh-dev \
+    bash /work/robotraconteur-broker/scripts/interop-wrappers.sh
+```
+
 ## Using the broker
 
 ```
