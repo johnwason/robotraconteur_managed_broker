@@ -10,12 +10,16 @@ set -u -o pipefail
 RB=${RB:-/work/robotraconteur-broker/target/debug}
 CXXTEST=${CXXTEST:-/work/build-mt/test/out_debug/bin/robotraconteur_test_managed_transport}
 SCHEME=rr+workers
+# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-broker-py
+# runs the same checks against the Python broker.
+BROKER=${BROKER:-$RB/robotraconteur-broker}
+echo "broker: $BROKER"
 fail=0
 for MODE in direct broker; do
   D=$(mktemp -d /tmp/rri-XXXXXX)
   EXTRA=""
   [ "$MODE" = broker ] && EXTRA="--force-broker-mode"
-  RUST_LOG=info "$RB/robotraconteur-broker" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
+  RUST_LOG=info "$BROKER" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
   BPID=$!
   for i in $(seq 100); do [ -S "$D/broker.sock" ] && break; sleep 0.05; done
   # keep the Rust server's stdin open until we close it

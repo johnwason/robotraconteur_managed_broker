@@ -12,6 +12,10 @@ RB=${RB:-/work/robotraconteur-broker/target/debug}
 BUILD=${BUILD:-/work/build-full}
 SRC=${SRC:-/work/robotraconteur}
 SCHEME=rr+workers
+# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-broker-py
+# runs the same checks against the Python broker.
+BROKER=${BROKER:-$RB/robotraconteur-broker}
+echo "broker: $BROKER"
 export PYTHONPATH="$BUILD/out/Python3:$SRC/test/python"
 export ROBOTRACONTEUR_ROBDEF_PATH="$SRC/test/robdef"
 JAVA_CMD=(java -cp "$BUILD/out/Java/RobotRaconteur.jar:$BUILD/test/out/Java/RobotRaconteurJavaTest.jar"
@@ -33,14 +37,14 @@ run() {
 }
 
 # Python <-> Python through the Rust broker (the test starts its own broker in both modes)
-run "pytest test_managed_transport.py" env ROBOTRACONTEUR_TEST_MANAGED_BROKER="$RB/robotraconteur-broker" \
+run "pytest test_managed_transport.py" env ROBOTRACONTEUR_TEST_MANAGED_BROKER="$BROKER" \
   python3 -m pytest -q -p no:cacheprovider "$SRC/test/python/RobotRaconteurTest/test_managed_transport.py"
 
 for MODE in direct broker; do
   D=$(mktemp -d /tmp/rri-XXXXXX)
   EXTRA=""
   [ "$MODE" = broker ] && EXTRA="--force-broker-mode"
-  RUST_LOG=info "$RB/robotraconteur-broker" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
+  RUST_LOG=info "$BROKER" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
   BPID=$!
   for i in $(seq 100); do [ -S "$D/broker.sock" ] && break; sleep 0.05; done
   mkfifo "$D/srv.in"
