@@ -6,9 +6,9 @@ The C++ reference member is `RobotRaconteur::ManagedTransport` in RobotRaconteur
 
 | Crate | Contents |
 |---|---|
-| `crates/managed-proto` (`robotraconteur-managed-proto`) | Wire protocol shared by broker and member: tickets, preface, `ManagedConnect` handshake, `ControlLink` (transactions, heartbeats), env var parsing |
-| `crates/broker` (`robotraconteur-broker`) | Embeddable broker library: `BrokerBuilder` → `Broker`, `trait BrokerPolicy` (+ `DefaultPolicy`: same uid + token), `trait SchemeProvider` (takeover streams, `open_incoming`, directory entries), events, revocation, `spawn` (feature) |
-| `crates/broker-cli` (`robotraconteur-broker-cli`, binary `robotraconteur-broker`) | Standalone broker: CLI + TOML config, `[[spawn]]` members, trailing `-- command`, `--exit-with-parent` |
+| `crates/managed-proto` (`robotraconteur-managed-proto`) | Wire protocol shared by broker and member: tickets, preface, `ManagedConnect` handshake, `ControlLink` (requests, heartbeats), env var parsing |
+| `crates/broker` (`robotraconteur-managed-broker`) | Embeddable broker library: `BrokerBuilder` → `Broker`, `trait BrokerPolicy` (+ `DefaultPolicy`: same uid + token), `trait SchemeProvider` (takeover streams, `open_incoming`, directory entries), events, revocation, `spawn` (feature) |
+| `crates/broker-cli` (`robotraconteur-managed-broker-cli`, binary `robotraconteur-managed-broker`) | Standalone broker: CLI + TOML config, `[[spawn]]` members, trailing `-- command`, `--exit-with-parent` |
 | `crates/managed` (`robotraconteur-managed`) | ManagedTransport member for the Rust node. Uses only the public API of the `robotraconteur` crate; intended to move into it as `transport/managed.rs` |
 
 Depends on `~/scratch/rr_rust/robotraconteur_rust/crates/robotraconteur` by path (read-only).
@@ -45,7 +45,7 @@ podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-racmesh-dev \
 ## Using the broker
 
 ```
-robotraconteur-broker --socket $XDG_RUNTIME_DIR/app/broker.sock --scheme rr+workers -- ./main
+robotraconteur-managed-broker --socket $XDG_RUNTIME_DIR/app/broker.sock --scheme rr+workers -- ./main
 ```
 
 launches `./main` with `ROBOTRACONTEUR_MANAGED_BROKERS=rr+workers@fd:N`; a C++ program attaches with

@@ -7,7 +7,7 @@
 //!
 //! ```no_run
 //! # async fn f() -> robotraconteur::RRResult<()> {
-//! use robotraconteur_broker::{BrokerBuilder, DefaultPolicy};
+//! use robotraconteur_managed_broker::{BrokerBuilder, DefaultPolicy};
 //! use std::sync::Arc;
 //! let broker = BrokerBuilder::new("/run/user/1000/myapp/broker.sock")
 //!     .policy(Arc::new(DefaultPolicy { token: Some("secret".into()), ..Default::default() }))

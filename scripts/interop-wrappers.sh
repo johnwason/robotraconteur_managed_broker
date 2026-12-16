@@ -12,9 +12,9 @@ RB=${RB:-/work/robotraconteur-broker/target/debug}
 BUILD=${BUILD:-/work/build-full}
 SRC=${SRC:-/work/robotraconteur}
 SCHEME=rr+workers
-# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-broker-py
+# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-managed-broker-py
 # runs the same checks against the Python broker.
-BROKER=${BROKER:-$RB/robotraconteur-broker}
+BROKER=${BROKER:-$RB/robotraconteur-managed-broker}
 echo "broker: $BROKER"
 export PYTHONPATH="$BUILD/out/Python3:$SRC/test/python"
 export ROBOTRACONTEUR_ROBDEF_PATH="$SRC/test/robdef"

@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use robotraconteur::transport::ParsedConnectionUrl;
 use robotraconteur::{RRError, RRResult, RobotRaconteurNode};
-use robotraconteur_broker::*;
+use robotraconteur_managed_broker::*;
 use robotraconteur_managed::{ManagedTransport, ManagedTransportOptions};
 use robotraconteur_test::{register_all_service_types, service_test, service_test_client};
 use std::sync::Arc;

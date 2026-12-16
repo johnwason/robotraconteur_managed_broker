@@ -1,5 +1,5 @@
 [package]
-name = "robotraconteur-broker"
+name = "robotraconteur-managed-broker"
 description = "Embeddable Robot Raconteur ManagedTransport broker"
 version.workspace = true
 edition.workspace = true

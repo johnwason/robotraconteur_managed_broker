@@ -16,7 +16,7 @@ license = "Apache-2.0"
 robotraconteur = { path = "../../rr_rust/robotraconteur_rust/crates/robotraconteur" }
 robotraconteur-test = { path = "../../rr_rust/robotraconteur_rust/crates/robotraconteur-test" }
 robotraconteur-managed-proto = { path = "crates/managed-proto" }
-robotraconteur-broker = { path = "crates/broker" }
+robotraconteur-managed-broker = { path = "crates/broker" }
 robotraconteur-managed = { path = "crates/managed" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-util = "0.7"

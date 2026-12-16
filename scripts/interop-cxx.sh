@@ -10,9 +10,9 @@ set -u -o pipefail
 RB=${RB:-/work/robotraconteur-broker/target/debug}
 CXXTEST=${CXXTEST:-/work/build-mt/test/out_debug/bin/robotraconteur_test_managed_transport}
 SCHEME=rr+workers
-# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-broker-py
+# Broker under test: the Rust broker by default; BROKER=/work/robotraconteur-managed-broker-py/bin/robotraconteur-managed-broker-py
 # runs the same checks against the Python broker.
-BROKER=${BROKER:-$RB/robotraconteur-broker}
+BROKER=${BROKER:-$RB/robotraconteur-managed-broker}
 echo "broker: $BROKER"
 fail=0
 for MODE in direct relay; do

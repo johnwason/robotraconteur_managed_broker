@@ -1116,40 +1116,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "robotraconteur-broker"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "libc",
- "rand 0.8.8",
- "robotraconteur",
- "robotraconteur-managed",
- "robotraconteur-managed-proto",
- "robotraconteur-test",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "robotraconteur-broker-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "libc",
- "robotraconteur",
- "robotraconteur-broker",
- "serde",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "robotraconteur-gen"
 version = "0.1.0"
 dependencies = [
@@ -1169,6 +1135,40 @@ dependencies = [
  "robotraconteur-test",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "robotraconteur-managed-broker"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "rand 0.8.8",
+ "robotraconteur",
+ "robotraconteur-managed",
+ "robotraconteur-managed-proto",
+ "robotraconteur-test",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "robotraconteur-managed-broker-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "robotraconteur",
+ "robotraconteur-managed-broker",
+ "serde",
+ "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

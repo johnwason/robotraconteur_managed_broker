@@ -1,8 +1,8 @@
-//! `robotraconteur-broker`: a standalone ManagedTransport broker with the default policy
+//! `robotraconteur-managed-broker`: a standalone ManagedTransport broker with the default policy
 //! (same user plus optional token).
 //!
 //! ```text
-//! robotraconteur-broker --socket /run/user/1000/app/broker.sock --scheme rr+workers \
+//! robotraconteur-managed-broker --socket /run/user/1000/app/broker.sock --scheme rr+workers \
 //!     --token-file ~/.config/app/token -- python3 main.py
 //! ```
 //!
@@ -11,16 +11,16 @@
 //! `[[spawn]]` entries in the TOML config launch further members the same way.
 
 use clap::Parser;
-use robotraconteur_broker::{BrokerBuilder, BrokerEvent, BrokerOptions, DefaultPolicy};
+use robotraconteur_managed_broker::{BrokerBuilder, BrokerEvent, BrokerOptions, DefaultPolicy};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug, Default)]
-#[command(name = "robotraconteur-broker", version, about = "Robot Raconteur ManagedTransport broker")]
+#[command(name = "robotraconteur-managed-broker", version, about = "Robot Raconteur ManagedTransport broker")]
 struct Cli {
-    /// Control socket path (default: $XDG_RUNTIME_DIR/robotraconteur-broker/broker.sock)
+    /// Control socket path (default: $XDG_RUNTIME_DIR/robotraconteur-managed-broker/broker.sock)
     #[arg(long)]
     socket: Option<PathBuf>,
     /// Data socket path for relayed connections (default: next to the control socket)
@@ -107,11 +107,11 @@ struct SpawnConfig {
 
 fn default_socket() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d).join("robotraconteur-broker").join("broker.sock"),
+        Some(d) if !d.is_empty() => PathBuf::from(d).join("robotraconteur-managed-broker").join("broker.sock"),
         _ => {
             // SAFETY: getuid cannot fail
             let uid = unsafe { libc::getuid() };
-            PathBuf::from(format!("/tmp/robotraconteur-broker-{uid}")).join("broker.sock")
+            PathBuf::from(format!("/tmp/robotraconteur-managed-broker-{uid}")).join("broker.sock")
         }
     }
 }
@@ -158,7 +158,7 @@ fn settings(cli: Cli) -> Result<Settings, String> {
         }
     }
     for s in &schemes {
-        if !robotraconteur_broker::proto::is_valid_scheme(s) || robotraconteur_broker::proto::is_reserved_scheme(s) {
+        if !robotraconteur_managed_broker::proto::is_valid_scheme(s) || robotraconteur_managed_broker::proto::is_reserved_scheme(s) {
             return Err(format!("invalid or reserved scheme \"{s}\""));
         }
     }
@@ -220,7 +220,7 @@ async fn main() {
     let s = match settings(Cli::parse()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("robotraconteur-broker: {e}");
+            eprintln!("robotraconteur-managed-broker: {e}");
             std::process::exit(2);
         }
     };
@@ -248,7 +248,7 @@ async fn run(s: Settings) -> i32 {
     let broker = match b.start().await {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("robotraconteur-broker: {e}");
+            eprintln!("robotraconteur-managed-broker: {e}");
             return 1;
         }
     };
@@ -260,7 +260,7 @@ async fn run(s: Settings) -> i32 {
     );
     if s.print_env {
         if s.schemes.is_empty() {
-            eprintln!("robotraconteur-broker: --print-env needs at least one --scheme");
+            eprintln!("robotraconteur-managed-broker: --print-env needs at least one --scheme");
         } else if let Some(e) = broker.env_entry(&s.schemes, s.token.as_deref()) {
             use std::io::Write;
             println!("ROBOTRACONTEUR_MANAGED_BROKERS={e}");
@@ -290,7 +290,7 @@ async fn run(s: Settings) -> i32 {
         match broker.spawn(&mut command(&sp.command, &sp.env), &schemes).await {
             Ok(c) => children.push(c),
             Err(e) => {
-                eprintln!("robotraconteur-broker: cannot launch {:?}: {e}", sp.command);
+                eprintln!("robotraconteur-managed-broker: cannot launch {:?}: {e}", sp.command);
                 broker.close();
                 return 1;
             }
@@ -302,7 +302,7 @@ async fn run(s: Settings) -> i32 {
         match broker.spawn(&mut command(&s.command, &Default::default()), &s.schemes).await {
             Ok(c) => Some(c),
             Err(e) => {
-                eprintln!("robotraconteur-broker: cannot launch {:?}: {e}", s.command);
+                eprintln!("robotraconteur-managed-broker: cannot launch {:?}: {e}", s.command);
                 broker.close();
                 return 1;
             }
