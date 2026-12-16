@@ -43,6 +43,8 @@ pub mod ops {
     pub const INCOMING_TRANSPORT_CONNECTION: &str = "IncomingTransportConnection";
     pub const GET_LOCAL_NODE_SERVICES: &str = "GetLocalNodeServices";
     pub const CLOSE_CONNECTIONS: &str = "CloseConnections";
+    pub const CONNECTIONS_CLOSED: &str = "ConnectionsClosed";
+    pub const CONNECTIONS_RESUMED: &str = "ConnectionsResumed";
 }
 
 /// Handshake flags.
@@ -319,11 +321,18 @@ pub fn parse_brokers_env(v: &str) -> robotraconteur::RRResult<Vec<BrokerEnvEntry
             )));
         }
         let target = match target.strip_prefix("fd:") {
-            Some(n) => BrokerTarget::Fd(n.parse().map_err(|_| {
+            Some(n) => BrokerTarget::Fd(n.parse().ok().filter(|n| *n >= 0).ok_or_else(|| {
                 RRError::invalid_argument(format!("Invalid fd in {BROKERS_ENV_VAR} entry \"{entry}\""))
             })?),
             None => BrokerTarget::Path(target.to_string()),
         };
+        for (i, s) in schemes.iter().enumerate() {
+            if schemes[..i].contains(s) || out.iter().any(|e: &BrokerEnvEntry| e.schemes.contains(s)) {
+                return Err(RRError::invalid_argument(format!(
+                    "Scheme \"{s}\" appears more than once in {BROKERS_ENV_VAR}"
+                )));
+            }
+        }
         out.push(BrokerEnvEntry {
             schemes,
             target,
@@ -331,6 +340,28 @@ pub fn parse_brokers_env(v: &str) -> robotraconteur::RRResult<Vec<BrokerEnvEntry
         });
     }
     Ok(out)
+}
+
+/// The `ROBOTRACONTEUR_MANAGED_BROKERS` value for a child launched with `entry` (spec §6): the
+/// `inherited` value of this process without its `fd:` entries, whose descriptors the child does
+/// not have, and without the schemes of `entry`, followed by `entry`. Malformed inherited entries
+/// are dropped.
+pub fn child_brokers_env(inherited: Option<&str>, entry: &BrokerEnvEntry) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in inherited.unwrap_or("").split(';') {
+        let Ok(parsed) = parse_brokers_env(raw) else { continue };
+        for mut e in parsed {
+            if matches!(e.target, BrokerTarget::Fd(_)) {
+                continue;
+            }
+            e.schemes.retain(|s| !entry.schemes.contains(s));
+            if !e.schemes.is_empty() {
+                out.push(e.to_string());
+            }
+        }
+    }
+    out.push(entry.to_string());
+    out.join(";")
 }
 
 #[cfg(test)]
@@ -373,5 +404,24 @@ mod tests {
         assert!(parse_brokers_env("@/x").is_err());
         assert!(parse_brokers_env("rr+a@fd:x").is_err());
         assert!(parse_brokers_env("").unwrap().is_empty());
+        assert!(parse_brokers_env("rr+a@fd:-1").is_err());
+        assert!(parse_brokers_env("rr+a@/x;rr+b,rr+a@/y").is_err());
+        assert!(parse_brokers_env("rr+a,rr+a@/x").is_err());
+    }
+
+    #[test]
+    fn child_env() {
+        let mine = BrokerEnvEntry {
+            schemes: vec!["rr+w".into()],
+            target: BrokerTarget::Fd(7),
+            token: None,
+        };
+        assert_eq!(child_brokers_env(None, &mine), "rr+w@fd:7");
+        assert_eq!(child_brokers_env(Some(" "), &mine), "rr+w@fd:7");
+        // inherited descriptors and shadowed schemes go, other path entries stay
+        assert_eq!(
+            child_brokers_env(Some("rr+p@fd:5;rr+w,rr+q@/run/b.sock#tok;rr+w@/run/c.sock;junk"), &mine),
+            "rr+q@/run/b.sock#tok;rr+w@fd:7"
+        );
     }
 }

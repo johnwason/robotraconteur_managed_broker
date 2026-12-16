@@ -132,6 +132,8 @@ pub struct ManagedConnectResponse {
     pub data_address: Option<String>,
     pub listen_dir: Option<String>,
     pub flags: Vec<String>,
+    /// Broker session id, which scopes connection ids (spec §2.6).
+    pub session: Option<String>,
     /// Broker NodeID (header `SenderNodeID`).
     pub broker_id: NodeID,
 }
@@ -169,6 +171,9 @@ impl ManagedConnectResponse {
                     e.elements.push(string_el("listen_dir", v));
                 }
                 e.elements.push(string_list_el("flags", &r.flags));
+                if let Some(v) = &r.session {
+                    e.elements.push(string_el("session", v));
+                }
             }
             Err(err) => set_entry_error(&mut e, err),
         }
@@ -190,6 +195,7 @@ impl ManagedConnectResponse {
             data_address: get_opt_string(e, "data_address"),
             listen_dir: get_opt_string(e, "listen_dir"),
             flags: get_string_list(e, "flags"),
+            session: get_opt_string(e, "session"),
             broker_id: m.header.sender_node_id,
         };
         capabilities::check_answer(&r.capabilities)?;
@@ -285,6 +291,7 @@ mod tests {
                 schemes: req.schemes.clone(),
                 nodename: Some("n1".into()),
                 flags: vec!["exclusive".into()],
+                session: Some("s1".into()),
                 ..Default::default()
             };
             write_frame(&mut b, &ManagedConnectResponse::to_message(&Ok(r), broker_id, NodeID::ANY))
@@ -301,6 +308,7 @@ mod tests {
         let r = member_handshake(&mut a, &req, Duration::from_secs(1)).await.unwrap();
         assert_eq!(r.nodename.as_deref(), Some("n1"));
         assert!(r.has_flag("exclusive"));
+        assert_eq!(r.session.as_deref(), Some("s1"));
         assert_eq!(r.broker_id, broker_id);
         assert_eq!(r.control_version(), capabilities::CONTROL_V1);
         srv.await.unwrap();

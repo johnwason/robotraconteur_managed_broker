@@ -28,6 +28,9 @@ pub struct BrokerOptions {
     pub handshake_timeout: Duration,
     /// How long an unused ticket stays valid.
     pub ticket_lifetime: Duration,
+    /// How long `direct` connection records are kept after a member's control link drops, so the
+    /// member can resume them when it reconnects (spec §2.6).
+    pub resume_retention: Duration,
     pub link: ControlLinkConfig,
 }
 
@@ -38,6 +41,7 @@ impl Default for BrokerOptions {
             request_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
             ticket_lifetime: Duration::from_secs(30),
+            resume_retention: Duration::from_secs(30),
             link: ControlLinkConfig::default(),
         }
     }
@@ -151,6 +155,7 @@ impl BrokerBuilder {
         let inner = Arc::new_cyclic(|w| Inner {
             self_weak: w.clone(),
             broker_id: self.broker_id.unwrap_or_else(NodeID::new_random),
+            session: new_ticket(),
             control_path,
             data_path,
             listen_dir,
@@ -197,6 +202,8 @@ pub struct Broker(Arc<Inner>);
 struct Inner {
     self_weak: Weak<Inner>,
     broker_id: NodeID,
+    /// Random per broker start. Scopes connection ids (spec §2.6).
+    session: String,
     control_path: Option<PathBuf>,
     data_path: PathBuf,
     listen_dir: PathBuf,
@@ -218,10 +225,71 @@ struct State {
     tickets: Vec<TicketSlot>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    /// Both members report the end of the stream with `ConnectionsClosed`.
+    Direct,
+    /// The record ends with its [`ProxyPair`].
+    Relay,
+    /// One end is a scheme provider. The record ends when the member leaves.
+    Provider,
+}
+
+enum PartyState {
+    /// On a member's current control link.
+    Attached,
+    /// The member's control link dropped at this time. It may resume the stream.
+    Detached(Instant),
+    /// The member reported that its side ended.
+    Released,
+}
+
+struct Party {
+    member: u64,
+    nodeid: NodeID,
+    state: PartyState,
+}
+
+impl Party {
+    fn of(m: &MemberInfo) -> Party {
+        Party {
+            member: m.id,
+            nodeid: m.nodeid,
+            state: PartyState::Attached,
+        }
+    }
+    fn attached_to(&self, member: u64) -> bool {
+        self.member == member && matches!(self.state, PartyState::Attached)
+    }
+}
+
+impl State {
+    /// Remove the unused tickets of these connections. Drop the result with the state unlocked.
+    fn take_conn_tickets(&mut self, ids: &[u32]) -> Vec<TicketSlot> {
+        let (gone, keep) = std::mem::take(&mut self.tickets)
+            .into_iter()
+            .partition(|t| ids.contains(&t.kind.conn_id()));
+        self.tickets = keep;
+        gone
+    }
+}
+
 struct ConnRecord {
-    requester: u64,
-    target: Option<u64>,
+    kind: RecordKind,
+    /// The member sides: requester and target, or only one of them with a provider.
+    parties: Vec<Party>,
     cancel: CancellationToken,
+}
+
+impl ConnRecord {
+    /// No side is attached, and none can resume any more.
+    fn is_finished(&self, retention: Duration) -> bool {
+        self.parties.iter().all(|p| match p.state {
+            PartyState::Attached => false,
+            PartyState::Detached(t) => t.elapsed() >= retention,
+            PartyState::Released => true,
+        })
+    }
 }
 
 struct TicketSlot {
@@ -233,13 +301,33 @@ struct TicketSlot {
 enum SlotKind {
     Pair { pair: Arc<ProxyPair>, side_a: bool },
     Takeover { conn_id: u32, sink: oneshot::Sender<TakeoverStream> },
-    Incoming { sink: oneshot::Sender<UnixStream> },
+    Incoming { conn_id: u32, sink: oneshot::Sender<UnixStream> },
 }
 
+impl SlotKind {
+    fn conn_id(&self) -> u32 {
+        match self {
+            SlotKind::Pair { pair, .. } => pair.conn_id,
+            SlotKind::Takeover { conn_id, .. } | SlotKind::Incoming { conn_id, .. } => *conn_id,
+        }
+    }
+}
+
+/// The two ends of a relayed stream. Held by its unused tickets and then by the pump; the
+/// connection record goes when the last of them does. Never drop one with the state locked.
 struct ProxyPair {
+    broker: Weak<Inner>,
     conn_id: u32,
     cancel: CancellationToken,
     slots: Mutex<(Option<UnixStream>, Option<UnixStream>)>,
+}
+
+impl Drop for ProxyPair {
+    fn drop(&mut self) {
+        if let Some(b) = self.broker.upgrade() {
+            b.state.lock().unwrap().conns.remove(&self.conn_id);
+        }
+    }
 }
 
 struct Member {
@@ -322,7 +410,7 @@ impl Inner {
             .cloned()
     }
 
-    fn new_conn(&self, requester: u64, target: Option<u64>) -> (u32, CancellationToken) {
+    fn new_conn(&self, kind: RecordKind, parties: Vec<Party>) -> (u32, CancellationToken) {
         let mut st = self.state.lock().unwrap();
         loop {
             st.next_conn = st.next_conn.wrapping_add(1);
@@ -332,8 +420,8 @@ impl Inner {
                 st.conns.insert(
                     id,
                     ConnRecord {
-                        requester,
-                        target,
+                        kind,
+                        parties,
                         cancel: cancel.clone(),
                     },
                 );
@@ -342,10 +430,63 @@ impl Inner {
         }
     }
 
+    /// Forget a connection: cut it if it is relayed, and void its unused tickets.
     fn drop_conn(&self, id: u32) {
-        if let Some(c) = self.state.lock().unwrap().conns.remove(&id) {
+        let (rec, tickets) = {
+            let mut st = self.state.lock().unwrap();
+            (st.conns.remove(&id), st.take_conn_tickets(&[id]))
+        };
+        if let Some(c) = rec {
             c.cancel.cancel();
         }
+        drop(tickets);
+    }
+
+    /// Error if connection `id` was revoked while it was being set up.
+    fn check_not_revoked(&self, id: u32) -> RRResult<()> {
+        if self.state.lock().unwrap().conns.contains_key(&id) {
+            Ok(())
+        } else {
+            Err(RRError::connection("Connection was revoked"))
+        }
+    }
+
+    /// `ConnectionsClosed`: release this member's side of its `direct` connections.
+    fn connections_closed(&self, m: &MemberInfo, ids: &[u32]) {
+        let mut st = self.state.lock().unwrap();
+        for id in ids {
+            let Some(c) = st.conns.get_mut(id).filter(|c| c.kind == RecordKind::Direct) else { continue };
+            for p in c.parties.iter_mut().filter(|p| p.nodeid == m.nodeid) {
+                p.state = PartyState::Released;
+            }
+            if c.is_finished(self.options.resume_retention) {
+                st.conns.remove(id);
+            }
+        }
+    }
+
+    /// `ConnectionsResumed`: move the listed `direct` connections to the member's new control
+    /// link and release the ones it no longer has. Returns the ids the member must close.
+    fn connections_resumed(&self, m: &MemberInfo, ids: &[u32]) -> Vec<u32> {
+        let mut st = self.state.lock().unwrap();
+        let mut accepted = Vec::new();
+        for (id, c) in st.conns.iter_mut().filter(|(_, c)| c.kind == RecordKind::Direct) {
+            for p in c.parties.iter_mut().filter(|p| p.nodeid == m.nodeid) {
+                match p.state {
+                    PartyState::Released => {}
+                    _ if ids.contains(id) => {
+                        p.member = m.id;
+                        p.state = PartyState::Attached;
+                        accepted.push(*id);
+                    }
+                    PartyState::Detached(_) => p.state = PartyState::Released,
+                    PartyState::Attached => {}
+                }
+            }
+        }
+        st.conns
+            .retain(|_, c| c.kind != RecordKind::Direct || !c.is_finished(self.options.resume_retention));
+        ids.iter().filter(|id| !accepted.contains(id)).copied().collect()
     }
 
     fn add_ticket(&self, ticket: Vec<u8>, kind: SlotKind) {
@@ -562,6 +703,7 @@ impl Inner {
             data_address: Some(self.data_path.to_string_lossy().to_string()),
             listen_dir: Some(self.listen_dir.to_string_lossy().to_string()),
             flags,
+            session: Some(self.session.clone()),
             broker_id: self.broker_id,
         };
         Ok((m, resp))
@@ -571,11 +713,16 @@ impl Inner {
         let m = {
             let mut st = self.state.lock().unwrap();
             let Some(m) = st.members.remove(&id) else { return };
-            // Forget connection records whose parties are both gone. Relayed streams keep their
-            // own cancel token and end on their own.
-            let live: Vec<u64> = st.members.keys().copied().collect();
+            // The member may reconnect and resume its direct streams. Relayed streams end on their
+            // own.
+            let now = Instant::now();
+            for p in st.conns.values_mut().flat_map(|c| c.parties.iter_mut()) {
+                if p.attached_to(id) {
+                    p.state = PartyState::Detached(now);
+                }
+            }
             st.conns
-                .retain(|_, c| live.contains(&c.requester) || c.target.map(|t| live.contains(&t)).unwrap_or(false));
+                .retain(|_, c| c.kind != RecordKind::Provider || !c.is_finished(Duration::ZERO));
             m
         };
         if let Some(l) = m.link.get() {
@@ -596,6 +743,14 @@ impl Inner {
                 };
                 self.emit(BrokerEvent::ServicesChanged(info));
                 Ok(Vec::new())
+            }
+            ops::CONNECTIONS_CLOSED => {
+                self.connections_closed(&m.info(), &get_u32_array(&req, "connection_ids"));
+                Ok(Vec::new())
+            }
+            ops::CONNECTIONS_RESUMED => {
+                let close = self.connections_resumed(&m.info(), &get_u32_array(&req, "connection_ids"));
+                Ok(vec![u32_array_el("close_ids", &close)])
             }
             ops::QUERY_NODES => self.query_nodes(m, &req).await,
             ops::REQUEST_TRANSPORT_CONNECTION => self.request_connection(m, &req).await,
@@ -678,7 +833,7 @@ impl Inner {
             Some(p) => match p.resolve(&Broker(self.clone()), &ai, &url).await? {
                 Resolution::Member(id) => self.member(id).ok_or_else(|| RRError::node_not_found("Node not found"))?,
                 Resolution::Takeover { peer, sink } => {
-                    let (conn_id, _) = self.new_conn(ai.id, None);
+                    let (conn_id, _) = self.new_conn(RecordKind::Provider, vec![Party::of(&ai)]);
                     let t = new_ticket_bytes(MIN_TICKET_LEN);
                     self.add_ticket(t.clone(), SlotKind::Takeover { conn_id, sink });
                     let mut ret = vec![
@@ -700,7 +855,11 @@ impl Inner {
             mode = Mode::Relay;
         }
         let blink = b.link()?;
-        let (conn_id, cancel) = self.new_conn(ai.id, Some(bi.id));
+        let kind = match mode {
+            Mode::Direct => RecordKind::Direct,
+            Mode::Relay => RecordKind::Relay,
+        };
+        let (conn_id, cancel) = self.new_conn(kind, vec![Party::of(&ai), Party::of(&bi)]);
 
         let mut inc = vec![
             string_el("mode", mode.as_str()),
@@ -717,6 +876,7 @@ impl Inner {
                 let ta = new_ticket_bytes(MIN_TICKET_LEN);
                 let tb = new_ticket_bytes(MIN_TICKET_LEN);
                 let pair = Arc::new(ProxyPair {
+                    broker: self.self_weak.clone(),
                     conn_id,
                     cancel,
                     slots: Mutex::new((None, None)),
@@ -732,6 +892,7 @@ impl Inner {
                     self.drop_conn(conn_id);
                     return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
                 }
+                self.check_not_revoked(conn_id)?;
                 Ok(ret)
             }
             Mode::Direct => {
@@ -752,6 +913,7 @@ impl Inner {
                     return Err(RRError::connection("Target listened outside the broker listen directory"));
                 }
                 ret.push(string_el("address", &addr));
+                self.check_not_revoked(conn_id)?;
                 Ok(ret)
             }
         }
@@ -796,18 +958,16 @@ impl Inner {
                 };
                 if let Some((x, y)) = both {
                     let me = self.clone();
-                    let conn_id = pair.conn_id;
-                    let cancel = pair.cancel.clone();
                     tokio::spawn(async move {
-                        pump(x, y, cancel, &me.relayed_bytes).await;
-                        me.state.lock().unwrap().conns.remove(&conn_id);
+                        // holds the pair, and so the connection record, until the stream ends
+                        pump(x, y, pair.cancel.clone(), &me.relayed_bytes).await;
                     });
                 }
             }
             SlotKind::Takeover { conn_id, sink } => {
                 let _ = sink.send(TakeoverStream { stream: s, connection_id: conn_id });
             }
-            SlotKind::Incoming { sink } => {
+            SlotKind::Incoming { sink, .. } => {
                 let _ = sink.send(s);
             }
         }
@@ -818,12 +978,12 @@ impl Inner {
             return;
         }
         self.closed.cancel();
-        let members: Vec<Arc<Member>> = {
+        let (members, tickets): (Vec<Arc<Member>>, Vec<TicketSlot>) = {
             let mut st = self.state.lock().unwrap();
-            st.tickets.clear();
             st.conns.clear();
-            st.members.values().cloned().collect()
+            (st.members.values().cloned().collect(), std::mem::take(&mut st.tickets))
         };
+        drop(tickets);
         for m in members {
             if let Some(l) = m.link.get() {
                 l.close();
@@ -902,12 +1062,13 @@ async fn ticket_reaper(w: Weak<Inner>, closed: CancellationToken) {
             let mut st = b.state.lock().unwrap();
             let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut st.tickets).into_iter().partition(|t| t.expires >= now);
             st.tickets = keep;
+            let retention = b.options.resume_retention;
+            st.conns
+                .retain(|_, c| c.kind != RecordKind::Direct || !c.is_finished(retention));
             gone
         };
         for t in expired {
-            if let SlotKind::Pair { pair, .. } = t.kind {
-                b.drop_conn(pair.conn_id);
-            }
+            b.drop_conn(t.kind.conn_id());
         }
     }
 }
@@ -951,7 +1112,8 @@ impl Broker {
     pub fn find_member_by_id(&self, id: NodeID) -> Option<MemberInfo> {
         self.members().into_iter().find(|m| m.nodeid == id)
     }
-    /// Number of tracked connections (relayed, pending and direct records).
+    /// Number of tracked connections: relayed, pending and direct ones, including direct ones
+    /// kept for a member that may reconnect.
     pub fn connection_count(&self) -> usize {
         self.0.state.lock().unwrap().conns.len()
     }
@@ -1000,10 +1162,10 @@ impl Broker {
             return Err(RRError::connection("Member is not a server"));
         }
         let link = m.link()?;
-        let (conn_id, _) = inner.new_conn(0, Some(mi.id));
+        let (conn_id, _) = inner.new_conn(RecordKind::Provider, vec![Party::of(&mi)]);
         let t = new_ticket_bytes(MIN_TICKET_LEN);
         let (tx, rx) = oneshot::channel();
-        inner.add_ticket(t.clone(), SlotKind::Incoming { sink: tx });
+        inner.add_ticket(t.clone(), SlotKind::Incoming { conn_id, sink: tx });
         let mut inc = vec![
             string_el("mode", modes::RELAY),
             u32_el("connection_id", conn_id),
@@ -1031,18 +1193,20 @@ impl Broker {
     pub async fn revoke(&self, conn_ids: &[u32]) {
         let inner = &self.0;
         let mut per_member: HashMap<u64, Vec<u32>> = HashMap::new();
-        {
+        let tickets = {
             let mut st = inner.state.lock().unwrap();
             for id in conn_ids {
                 if let Some(c) = st.conns.remove(id) {
                     c.cancel.cancel();
-                    per_member.entry(c.requester).or_default().push(*id);
-                    if let Some(t) = c.target {
-                        per_member.entry(t).or_default().push(*id);
+                    // A detached side learns of it when it resumes (spec §2.6)
+                    for p in c.parties.iter().filter(|p| matches!(p.state, PartyState::Attached)) {
+                        per_member.entry(p.member).or_default().push(*id);
                     }
                 }
             }
-        }
+            st.take_conn_tickets(conn_ids)
+        };
+        drop(tickets);
         for (mid, ids) in per_member {
             if let Some(m) = inner.member(mid) {
                 if let Ok(l) = m.link() {
@@ -1064,7 +1228,7 @@ impl Broker {
         let mut v: Vec<u32> = st
             .conns
             .iter()
-            .filter(|(_, c)| c.requester == member || c.target == Some(member))
+            .filter(|(_, c)| c.parties.iter().any(|p| p.attached_to(member)))
             .map(|(k, _)| *k)
             .collect();
         v.sort();
@@ -1095,7 +1259,8 @@ impl Broker {
     }
 
     /// Launch a child process attached to this broker over an inherited socketpair
-    /// (`fd:<N>` entry appended to `ROBOTRACONTEUR_MANAGED_BROKERS`). The child is trusted.
+    /// (`fd:<N>` entry appended to `ROBOTRACONTEUR_MANAGED_BROKERS`, see [`child_brokers_env`]).
+    /// The child is trusted.
     #[cfg(feature = "spawn")]
     pub async fn spawn(
         &self,
@@ -1109,13 +1274,9 @@ impl Broker {
             schemes: schemes.to_vec(),
             target: BrokerTarget::Fd(fd),
             token: None,
-        }
-        .to_string();
-        let env = match std::env::var(BROKERS_ENV_VAR) {
-            Ok(v) if !v.trim().is_empty() => format!("{v};{entry}"),
-            _ => entry,
         };
-        cmd.env(BROKERS_ENV_VAR, env);
+        let inherited = std::env::var(BROKERS_ENV_VAR).ok();
+        cmd.env(BROKERS_ENV_VAR, child_brokers_env(inherited.as_deref(), &entry));
         // SAFETY: only async-signal-safe fcntl calls between fork and exec
         unsafe {
             cmd.pre_exec(move || {

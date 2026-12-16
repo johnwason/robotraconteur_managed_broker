@@ -288,6 +288,229 @@ async fn revocation() {
     }
 }
 
+struct NoRequests;
+#[async_trait]
+impl proto::ControlHandler for NoRequests {
+    async fn handle_request(
+        &self,
+        _l: Arc<proto::ControlLink>,
+        _r: robotraconteur::message::MessageEntry,
+    ) -> RRResult<Vec<robotraconteur::message::MessageElement>> {
+        Err(RRError::member_not_found("no operations"))
+    }
+}
+
+/// A client member that only speaks the control protocol, so a test can stop between the
+/// broker's answer and the dial.
+async fn raw_client(f: &Fixture) -> Arc<proto::ControlLink> {
+    let mut s = tokio::net::UnixStream::connect(&f.path).await.unwrap();
+    let req = proto::ManagedConnectRequest {
+        capabilities: proto::capabilities::member_offer(0),
+        schemes: vec![SCHEME.into()],
+        role: "client".into(),
+        ..Default::default()
+    };
+    let r = proto::member_handshake(&mut s, &req, Duration::from_secs(5)).await.unwrap();
+    assert!(r.session.is_some_and(|s| s.len() >= 32));
+    let any = robotraconteur::NodeID::ANY;
+    proto::ControlLink::start_owned(s, Arc::new(NoRequests), any, String::new(), r.broker_id, Default::default())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_of_pending_direct_stream() {
+    let f = broker().await;
+    let (_s, st) = server(&f, "managed_server", opts("server")).await;
+    let raw = raw_client(&f).await;
+    let ask = || raw.request(
+        proto::ops::REQUEST_TRANSPORT_CONNECTION,
+        vec![proto::string_el("url", &url("managed_server", "RobotRaconteurTestService"))],
+        Duration::from_secs(5),
+    );
+
+    // Revoked while the listener waits: the listener goes away
+    let r = ask().await.unwrap();
+    let (id, addr) = (proto::get_u32(&r, "connection_id", 0), proto::get_string(&r, "address"));
+    assert!(std::path::Path::new(&addr).exists());
+    f.broker.revoke(&[id]).await;
+    wait_for(|| !std::path::Path::new(&addr).exists(), "the listener to be removed").await;
+    assert!(tokio::net::UnixStream::connect(&addr).await.is_err());
+
+    // Revoked after the dial but before the preface: the ticket is refused
+    let r = ask().await.unwrap();
+    let (id, addr) = (proto::get_u32(&r, "connection_id", 0), proto::get_string(&r, "address"));
+    let mut s = tokio::net::UnixStream::connect(&addr).await.unwrap();
+    wait_for(|| !std::path::Path::new(&addr).exists(), "the accept").await;
+    f.broker.revoke(&[id]).await;
+    let ticket = proto::decode_ticket(&proto::get_string(&r, "ticket")).unwrap();
+    assert!(proto::client_preface(&mut s, &ticket, Duration::from_secs(5)).await.is_err());
+    assert!(st.connections().is_empty());
+    assert_eq!(f.broker.connection_count(), 0);
+
+    let m = f.broker.find_member_by_name("managed_server").unwrap();
+    assert!(f.broker.member_connections(m.id).is_empty());
+    raw.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_records_end_with_the_stream() {
+    let f = broker().await;
+    let (_s, st) = server(&f, "managed_server", opts("server")).await;
+    let (c, ct) = client(&f).await;
+    for _ in 0..3 {
+        let ctx = ping(&c, "managed_server").await.unwrap();
+        assert_eq!(f.broker.connection_count(), 1);
+        ctx.close().await.ok();
+        wait_for(|| f.broker.connection_count() == 0, "the record to end").await;
+    }
+    assert!(st.is_broker_connected() && ct.is_broker_connected());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_after_control_link_reconnect() {
+    for while_down in [false, true] {
+        let f = broker().await;
+        let (_s, st) = server(&f, "managed_server", opts("server")).await;
+        let (c, ct) = client(&f).await;
+        let ctx = ping(&c, "managed_server").await.unwrap();
+        let sm = f.broker.find_member_by_name("managed_server").unwrap().id;
+        let ids = f.broker.member_connections(sm);
+        assert_eq!(ids.len(), 1);
+        for m in f.broker.members() {
+            f.broker.disconnect_member(m.id);
+        }
+        if while_down {
+            f.broker.revoke(&ids).await;
+        }
+        wait_for(|| f.broker.members().len() == 2, "both members to reconnect").await;
+        if !while_down {
+            // both sides resume the stream on their new links
+            wait_for(
+                || f.broker.members().iter().all(|m| f.broker.member_connections(m.id) == ids),
+                "the stream to be resumed",
+            )
+            .await;
+            assert!(!ctx.closed_token().is_cancelled());
+            f.broker.revoke(&ids).await;
+        }
+        wait_for(
+            || st.connections().is_empty() && ct.connections().is_empty(),
+            "both ends to close the revoked stream",
+        )
+        .await;
+        assert_eq!(f.broker.connection_count(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_of_lost_members_expire() {
+    let f = broker_with(
+        DefaultPolicy::default(),
+        BrokerOptions {
+            resume_retention: Duration::from_millis(300),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut o = opts("server");
+    o.reconnect_period = None;
+    let (_s, _st) = server(&f, "managed_server", o).await;
+    let (c, ct) = client(&f).await;
+    let _ctx = ping(&c, "managed_server").await.unwrap();
+    for m in f.broker.members() {
+        f.broker.disconnect_member(m.id);
+    }
+    assert_eq!(f.broker.connection_count(), 1);
+    // the client resumes its side, so the record stays revocable
+    wait_for(|| f.broker.members().len() == 1, "the client to reconnect").await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(f.broker.connection_count(), 1);
+    f.broker.disconnect_member(f.broker.members()[0].id);
+    use robotraconteur::transport::Transport;
+    ct.close();
+    wait_for(|| f.broker.connection_count() == 0, "the record to expire").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_ignores_ids_of_an_earlier_session() {
+    let f = broker().await;
+    let (_s, st) = server(&f, "managed_server", opts("server")).await;
+    let (c, ct) = client(&f).await;
+    let old = ping(&c, "managed_server").await.unwrap();
+    let old_id = ct.connections()[0].connection_id;
+    f.broker.close();
+    wait_for(|| !st.is_broker_connected() && !ct.is_broker_connected(), "members to notice broker loss").await;
+    let b2 = BrokerBuilder::new(&f.path).start().await.unwrap();
+    wait_for(|| b2.members().len() == 2, "members to reconnect").await;
+    // the new broker numbers its connections from the start again
+    let c2 = client(&f).await;
+    let new = ping(&c2.0, "managed_server").await.unwrap();
+    assert_eq!(c2.1.connections()[0].connection_id, old_id);
+    b2.revoke(&[old_id]).await;
+    wait_for(|| new.closed_token().is_cancelled(), "the new stream to close").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!old.closed_token().is_cancelled());
+    assert_eq!(st.connections().len(), 1);
+    b2.close();
+}
+
+#[tokio::test]
+async fn inherited_socket_is_close_on_exec() {
+    use std::os::fd::IntoRawFd;
+    let (_parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    let fd = child.into_raw_fd();
+    let node = RobotRaconteurNode::new();
+    // SAFETY: plain fcntl calls on a descriptor this test owns, then handed to the transport
+    unsafe {
+        assert_eq!(libc::fcntl(fd, libc::F_SETFD, 0), 0);
+        let _t = ManagedTransport::from_fd(&node, fd, &[SCHEME], opts("server")).unwrap();
+        assert_ne!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+        // a descriptor that is not open is an error, not a crash
+        assert!(ManagedTransport::from_fd(&node, 1_000_000, &["rr+other"], opts("server")).is_err());
+    }
+}
+
+/// Child side of `environment_is_all_or_nothing`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn partial_environment_child() {
+    if std::env::var("RR_BROKER_TEST_CHILD").is_err() {
+        return;
+    }
+    let node = RobotRaconteurNode::new();
+    node.set_node_name("partial").unwrap();
+    assert!(ManagedTransport::create_from_environment(&node).await.is_err());
+    // the instance that had started is closed while this process and its node live on
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn environment_is_all_or_nothing() {
+    let f = broker().await;
+    let mut ev = f.broker.subscribe();
+    let start = std::time::Instant::now();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "partial_environment_child", "--nocapture"])
+        .env("RR_BROKER_TEST_CHILD", "1")
+        .env(
+            proto::BROKERS_ENV_VAR,
+            format!("{SCHEME}@{};rr+missing@/nonexistent/broker.sock", f.path.display()),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(10), ev.recv()).await.unwrap().unwrap() {
+            BrokerEvent::MemberJoined(_) => seen.push("joined"),
+            BrokerEvent::MemberLeft(_) => seen.push("left"),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, ["joined", "left"]);
+    assert!(child.try_wait().unwrap().is_none(), "left before the child exited ({:?})", start.elapsed());
+    assert!(child.wait().await.unwrap().success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_loss_and_reconnect() {
     for close_direct in [false, true] {

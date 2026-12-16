@@ -30,7 +30,7 @@ use robotraconteur::transport::stream::{StreamConnection, StreamConnectionConfig
 use robotraconteur::transport::{ParsedConnectionUrl, Transport, TransportConnection};
 use robotraconteur::{NodeID, RRError, RRResult, RobotRaconteurNode};
 use robotraconteur_managed_proto::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -128,6 +128,8 @@ pub struct ConnectionInfo {
     pub mode: String,
     pub scheme: String,
     pub connection_id: u32,
+    /// Broker session that `connection_id` belongs to (spec §2.6).
+    pub session: String,
     /// True for connections this member requested.
     pub outbound: bool,
     pub attested_verified: bool,
@@ -167,11 +169,12 @@ impl ConnectionInfo {
         m
     }
 
-    fn from_entry(e: &MessageEntry, mode: &str, scheme: &str, outbound: bool) -> ConnectionInfo {
+    fn from_entry(e: &MessageEntry, session: &str, mode: &str, scheme: &str, outbound: bool) -> ConnectionInfo {
         ConnectionInfo {
             mode: mode.to_string(),
             scheme: scheme.to_string(),
             connection_id: get_u32(e, "connection_id", 0),
+            session: session.to_string(),
             outbound,
             attested_verified: get_u32(e, "verified", 0) != 0,
             peer_nodeid: get_opt_string(e, "peer_nodeid").and_then(|s| s.parse().ok()),
@@ -205,6 +208,81 @@ struct ConnEntry {
     info: ConnectionInfo,
 }
 
+/// A data stream being set up.
+struct PendingEntry {
+    session: String,
+    connection_id: u32,
+    direct: bool,
+    cancel: CancellationToken,
+}
+
+/// Revoked ids remembered per broker session.
+const MAX_REVOKED_IDS: usize = 4096;
+
+/// Every data stream of the transport, and what the broker revoked. One lock covers both, so a
+/// revoked stream cannot attach (spec §2.6).
+#[derive(Default)]
+struct StreamTable {
+    /// Current broker session.
+    session: String,
+    conns: HashMap<usize, ConnEntry>,
+    pending: HashMap<u64, PendingEntry>,
+    next_pending: u64,
+    /// Ids revoked in this session. A stream whose setup arrives later is refused.
+    revoked: VecDeque<u32>,
+}
+
+/// Tracks one stream during setup. Dropping it before [`Inner::register_conn`] reports a `direct`
+/// stream as closed.
+struct PendingStream {
+    inner: Arc<Inner>,
+    key: u64,
+    session: String,
+    connection_id: u32,
+    direct: bool,
+    cancel: CancellationToken,
+    attached: bool,
+}
+
+impl PendingStream {
+    fn revoked_error() -> RRError {
+        RRError::connection("ManagedTransport connection was revoked or the transport was closed")
+    }
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        self.inner.streams.lock().unwrap().pending.remove(&self.key);
+        if !self.attached && self.direct {
+            self.inner.report_closed(&self.session, self.connection_id);
+        }
+    }
+}
+
+/// Closes a connection unless it is released.
+struct CloseOnDrop(Option<Arc<StreamConnection>>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.close();
+        }
+    }
+}
+
+/// Why an outbound attempt failed.
+enum AttemptError {
+    /// The `direct` listener is not there: ask for relay mode.
+    Unreachable(RRError),
+    Failed(RRError),
+}
+
+impl From<RRError> for AttemptError {
+    fn from(e: RRError) -> Self {
+        AttemptError::Failed(e)
+    }
+}
+
 #[derive(Default)]
 struct CtlState {
     link: Option<Arc<ControlLink>>,
@@ -220,7 +298,7 @@ struct Inner {
     schemes_static: &'static [&'static str],
     opts: ManagedTransportOptions,
     state: Mutex<CtlState>,
-    conns: Mutex<HashMap<usize, ConnEntry>>,
+    streams: Mutex<StreamTable>,
     closed: CancellationToken,
     self_weak: Weak<Inner>,
 }
@@ -319,7 +397,8 @@ impl ManagedTransport {
     }
 
     /// Attach over a connected socket inherited from the broker (`fd:<N>`). Takes ownership of
-    /// the descriptor. A member on an inherited socket cannot reconnect.
+    /// the descriptor and makes it close-on-exec, so child processes do not share the control
+    /// link. A member on an inherited socket cannot reconnect.
     ///
     /// # Safety
     /// `fd` must be an open AF_UNIX stream socket that nothing else owns.
@@ -330,6 +409,13 @@ impl ManagedTransport {
         opts: ManagedTransportOptions,
     ) -> RRResult<Arc<ManagedTransport>> {
         use std::os::fd::FromRawFd;
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return Err(RRError::invalid_argument(format!(
+                "Invalid inherited broker socket fd:{fd}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
         let s = std::os::unix::net::UnixStream::from_raw_fd(fd);
         Self::create(node, Target::Fd(Mutex::new(Some(s))), schemes, opts)
     }
@@ -373,7 +459,7 @@ impl ManagedTransport {
             schemes_static,
             opts,
             state: Mutex::new(CtlState::default()),
-            conns: Mutex::new(HashMap::new()),
+            streams: Mutex::new(StreamTable::default()),
             closed: CancellationToken::new(),
             self_weak: w.clone(),
         });
@@ -391,7 +477,8 @@ impl ManagedTransport {
         Ok(())
     }
 
-    /// Create, register and start one instance per `ROBOTRACONTEUR_MANAGED_BROKERS` entry.
+    /// Create, register and start one instance per `ROBOTRACONTEUR_MANAGED_BROKERS` entry. If any
+    /// entry fails, the instances already started are closed and the error is returned.
     pub async fn create_from_environment(node: &RobotRaconteurNode) -> RRResult<Vec<Arc<ManagedTransport>>> {
         let v = match std::env::var(BROKERS_ENV_VAR) {
             Ok(v) => v,
@@ -399,21 +486,34 @@ impl ManagedTransport {
         };
         let mut out = Vec::new();
         for e in parse_brokers_env(&v)? {
-            let opts = ManagedTransportOptions {
-                token: e.token.clone(),
-                ..Default::default()
-            };
-            let schemes: Vec<&str> = e.schemes.iter().map(String::as_str).collect();
-            let t = match e.target {
-                BrokerTarget::Path(p) => ManagedTransport::new(node, p, &schemes, opts)?,
-                // SAFETY: the broker handed this descriptor to us for exactly this purpose
-                BrokerTarget::Fd(fd) => unsafe { ManagedTransport::from_fd(node, fd, &schemes, opts)? },
-            };
-            node.register_transport(t.clone());
-            t.start().await?;
-            out.push(t);
+            if let Err(err) = Self::start_env_entry(node, &e, &mut out).await {
+                for t in &out {
+                    Transport::close(&**t);
+                }
+                return Err(err);
+            }
         }
         Ok(out)
+    }
+
+    async fn start_env_entry(
+        node: &RobotRaconteurNode,
+        e: &BrokerEnvEntry,
+        out: &mut Vec<Arc<ManagedTransport>>,
+    ) -> RRResult<()> {
+        let opts = ManagedTransportOptions {
+            token: e.token.clone(),
+            ..Default::default()
+        };
+        let schemes: Vec<&str> = e.schemes.iter().map(String::as_str).collect();
+        let t = match &e.target {
+            BrokerTarget::Path(p) => ManagedTransport::new(node, p, &schemes, opts)?,
+            // SAFETY: the broker handed this descriptor to us for exactly this purpose
+            BrokerTarget::Fd(fd) => unsafe { ManagedTransport::from_fd(node, *fd, &schemes, opts)? },
+        };
+        node.register_transport(t.clone());
+        out.push(t.clone());
+        t.start().await
     }
 
     pub fn schemes(&self) -> &[String] {
@@ -452,7 +552,7 @@ impl ManagedTransport {
     /// Broker information about a data connection of this transport.
     pub fn connection_info(&self, c: &Arc<dyn TransportConnection>) -> Option<ConnectionInfo> {
         let k = conn_key(c);
-        self.0.conns.lock().unwrap().get(&k).map(|e| {
+        self.0.streams.lock().unwrap().conns.get(&k).map(|e| {
             let mut i = e.info.clone();
             i.remote_node_id = c.remote_node_id();
             i
@@ -464,8 +564,9 @@ impl ManagedTransport {
     }
     /// All live data connections.
     pub fn connections(&self) -> Vec<ConnectionInfo> {
-        let g = self.0.conns.lock().unwrap();
-        g.values()
+        let g = self.0.streams.lock().unwrap();
+        g.conns
+            .values()
             .filter_map(|e| {
                 let c = e.conn.upgrade()?;
                 let mut i = e.info.clone();
@@ -546,6 +647,10 @@ impl Inner {
                 node.set_node_name(&n)?;
             }
         }
+        // Requests can arrive as soon as the link starts, so install the broker's answer first
+        let resumed = self.begin_session(resp.session.as_deref());
+        let broker_id = resp.broker_id;
+        self.state.lock().unwrap().connect = Some(resp);
         let me: Arc<Inner> = self.clone();
         let h: Arc<dyn ControlHandler> = me;
         let link = ControlLink::start(
@@ -553,20 +658,153 @@ impl Inner {
             Arc::downgrade(&h),
             node.node_id(),
             node.node_name(),
-            resp.broker_id,
+            broker_id,
             ControlLinkConfig::default(),
         );
-        {
-            let mut st = self.state.lock().unwrap();
-            st.link = Some(link.clone());
-            st.connect = Some(resp);
-        }
+        self.state.lock().unwrap().link = Some(link.clone());
         if self.closed.is_cancelled() {
             link.close();
             return Err(RRError::invalid_operation("ManagedTransport closed"));
         }
+        if resumed {
+            self.send_connections_resumed(&link);
+        }
         self.send_services_changed();
         Ok(())
+    }
+
+    /// Switch to the broker session of a new control link. True if it is the one before.
+    fn begin_session(&self, session: Option<&str>) -> bool {
+        // Without a session id every handshake starts a new one
+        let s = session.map(String::from).unwrap_or_else(|| format!("local:{}", random_name(16)));
+        let mut g = self.streams.lock().unwrap();
+        if g.session == s {
+            return true;
+        }
+        g.session = s;
+        g.revoked.clear();
+        false
+    }
+
+    fn session(&self) -> String {
+        self.streams.lock().unwrap().session.clone()
+    }
+
+    /// Tell the broker which `direct` streams survived the control link loss, and close the ones
+    /// it refuses.
+    fn send_connections_resumed(self: &Arc<Self>, link: &Arc<ControlLink>) {
+        let (session, ids) = {
+            let g = self.streams.lock().unwrap();
+            let live = g
+                .conns
+                .values()
+                .filter(|e| e.info.mode == modes::DIRECT && e.info.session == g.session)
+                .map(|e| e.info.connection_id);
+            let pending = g
+                .pending
+                .values()
+                .filter(|p| p.direct && p.session == g.session)
+                .map(|p| p.connection_id);
+            (g.session.clone(), live.chain(pending).collect::<Vec<u32>>())
+        };
+        let (me, link) = (self.clone(), link.clone());
+        tokio::spawn(async move {
+            let els = vec![u32_array_el("connection_ids", &ids)];
+            match link.request(ops::CONNECTIONS_RESUMED, els, Duration::from_secs(10)).await {
+                Ok(r) => me.revoke(&session, &get_u32_array(&r, "close_ids")),
+                // An older broker: keep the streams
+                Err(e) => tracing::debug!("ManagedTransport could not resume connections: {e}"),
+            }
+        });
+    }
+
+    /// Tell the broker that a `direct` stream ended. After a lost link the broker learns it from
+    /// `ConnectionsResumed` instead.
+    fn report_closed(&self, session: &str, connection_id: u32) {
+        if self.session() != session {
+            return;
+        }
+        let Some(link) = self.link() else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            let els = vec![u32_array_el("connection_ids", &[connection_id])];
+            let _ = link.request(ops::CONNECTIONS_CLOSED, els, Duration::from_secs(10)).await;
+        });
+    }
+
+    /// Start tracking a stream that is being set up. Fails if the broker already revoked it.
+    fn begin_stream(self: &Arc<Self>, info: &ConnectionInfo) -> RRResult<PendingStream> {
+        let mut g = self.streams.lock().unwrap();
+        if g.session == info.session && g.revoked.contains(&info.connection_id) {
+            return Err(PendingStream::revoked_error());
+        }
+        g.next_pending += 1;
+        let key = g.next_pending;
+        let direct = info.mode == modes::DIRECT;
+        let cancel = self.closed.child_token();
+        g.pending.insert(
+            key,
+            PendingEntry {
+                session: info.session.clone(),
+                connection_id: info.connection_id,
+                direct,
+                cancel: cancel.clone(),
+            },
+        );
+        Ok(PendingStream {
+            inner: self.clone(),
+            key,
+            session: info.session.clone(),
+            connection_id: info.connection_id,
+            direct,
+            cancel,
+            attached: false,
+        })
+    }
+
+    /// Close every live and pending stream with one of these ids, and refuse them from now on.
+    fn revoke(&self, session: &str, ids: &[u32]) {
+        let (pending, conns) = {
+            let mut g = self.streams.lock().unwrap();
+            if g.session != session {
+                return;
+            }
+            for id in ids {
+                if !g.revoked.contains(id) {
+                    g.revoked.push_back(*id);
+                }
+            }
+            while g.revoked.len() > MAX_REVOKED_IDS {
+                g.revoked.pop_front();
+            }
+            let pending: Vec<CancellationToken> = g
+                .pending
+                .values()
+                .filter(|p| p.session == session && ids.contains(&p.connection_id))
+                .map(|p| p.cancel.clone())
+                .collect();
+            let conns: Vec<Arc<dyn TransportConnection>> = g
+                .conns
+                .values()
+                .filter(|e| e.info.session == session && ids.contains(&e.info.connection_id))
+                .filter_map(|e| e.conn.upgrade())
+                .collect();
+            (pending, conns)
+        };
+        for p in pending {
+            p.cancel();
+        }
+        for c in conns {
+            c.close();
+        }
+    }
+
+    fn cancel_pending(&self) {
+        let v: Vec<CancellationToken> =
+            self.streams.lock().unwrap().pending.values().map(|p| p.cancel.clone()).collect();
+        for c in v {
+            c.cancel();
+        }
     }
 
     fn send_services_changed(self: &Arc<Self>) {
@@ -580,33 +818,56 @@ impl Inner {
         });
     }
 
-    fn register_conn(self: &Arc<Self>, c: &Arc<dyn TransportConnection>, info: ConnectionInfo) {
+    /// Turn a pending stream into a live one. Closes `c` and fails if the stream was revoked.
+    fn register_conn(
+        self: &Arc<Self>,
+        mut pending: PendingStream,
+        c: &Arc<dyn TransportConnection>,
+        info: ConnectionInfo,
+    ) -> RRResult<()> {
         let k = conn_key(c);
-        self.conns.lock().unwrap().insert(
-            k,
-            ConnEntry {
-                conn: Arc::downgrade(c),
-                info,
-            },
-        );
+        {
+            let mut g = self.streams.lock().unwrap();
+            let revoked = g.session == pending.session && g.revoked.contains(&pending.connection_id);
+            if revoked || pending.cancel.is_cancelled() {
+                drop(g);
+                c.close();
+                return Err(PendingStream::revoked_error());
+            }
+            g.pending.remove(&pending.key);
+            pending.attached = true;
+            g.conns.insert(
+                k,
+                ConnEntry {
+                    conn: Arc::downgrade(c),
+                    info,
+                },
+            );
+        }
         let w = self.self_weak.clone();
         let tok = c.closed_token();
+        let (session, id, direct) = (pending.session.clone(), pending.connection_id, pending.direct);
         tokio::spawn(async move {
             tok.cancelled().await;
             if let Some(i) = w.upgrade() {
-                i.conns.lock().unwrap().remove(&k);
+                i.streams.lock().unwrap().conns.remove(&k);
+                if direct {
+                    i.report_closed(&session, id);
+                }
             }
         });
         if self.closed.is_cancelled() {
             c.close();
         }
+        Ok(())
     }
 
     fn close_conns(&self, pred: impl Fn(&ConnectionInfo) -> bool) {
         let v: Vec<Arc<dyn TransportConnection>> = self
-            .conns
+            .streams
             .lock()
             .unwrap()
+            .conns
             .values()
             .filter(|e| pred(&e.info))
             .filter_map(|e| e.conn.upgrade())
@@ -667,7 +928,7 @@ impl Inner {
             .map(|u| u.scheme)
             .filter(|s| self.schemes.contains(s))
             .unwrap_or_else(|| self.schemes[0].clone());
-        let info = ConnectionInfo::from_entry(req, &mode, &scheme, false);
+        let info = ConnectionInfo::from_entry(req, &self.session(), &mode, &scheme, false);
         let ci = self.connect_info().unwrap_or_default();
         match mode.as_str() {
             modes::DIRECT => {
@@ -677,6 +938,7 @@ impl Inner {
                 let dir = get_opt_string(req, "listen_dir")
                     .or(ci.listen_dir)
                     .ok_or_else(|| RRError::connection("ManagedTransport broker did not supply listen_dir"))?;
+                let pending = self.begin_stream(&info)?;
                 let mut tries = 0;
                 let (listener, path) = loop {
                     let n = format!("{}.sock", random_name(16));
@@ -697,23 +959,28 @@ impl Inner {
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                 let me = self.clone();
                 let p2 = path.clone();
-                tokio::spawn(async move { me.accept_direct(listener, p2, ticket, info).await });
+                tokio::spawn(async move { me.accept_direct(listener, p2, ticket, info, pending).await });
                 Ok(vec![string_el("address", &path.to_string_lossy())])
             }
             modes::RELAY => {
                 let addr = get_opt_string(req, "address")
                     .or(ci.data_address)
                     .ok_or_else(|| RRError::connection("ManagedTransport broker did not supply a data address"))?;
+                let pending = self.begin_stream(&info)?;
                 let me = self.clone();
                 tokio::spawn(async move {
-                    let r = async {
+                    let dial = async {
                         let mut s = UnixStream::connect(&addr).await?;
                         client_preface(&mut s, &ticket, Duration::from_secs(10)).await?;
                         Ok::<_, RRError>(s)
-                    }
-                    .await;
+                    };
+                    let r = tokio::select! {
+                        biased;
+                        _ = pending.cancel.cancelled() => Err(PendingStream::revoked_error()),
+                        r = dial => r,
+                    };
                     match r {
-                        Ok(s) => me.attach_server(s, info),
+                        Ok(s) => me.attach_server(s, info, pending),
                         Err(e) => tracing::debug!("ManagedTransport relay mode dial failed: {e}"),
                     }
                 });
@@ -723,27 +990,42 @@ impl Inner {
         }
     }
 
-    async fn accept_direct(self: Arc<Self>, l: UnixListener, path: PathBuf, ticket: Vec<u8>, info: ConnectionInfo) {
+    async fn accept_direct(
+        self: Arc<Self>,
+        l: UnixListener,
+        path: PathBuf,
+        ticket: Vec<u8>,
+        info: ConnectionInfo,
+        pending: PendingStream,
+    ) {
+        // cancelled when the stream is revoked or the transport closes
+        let cancel = pending.cancel.clone();
         let r = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
             r = l.accept() => r.ok(),
             _ = tokio::time::sleep(Duration::from_secs(10)) => None,
-            _ = self.closed.cancelled() => None,
         };
         // one-shot: close and unlink before reading the preface
         drop(l);
         let _ = std::fs::remove_file(&path);
         let Some((mut s, _)) = r else {
-            tracing::debug!("ManagedTransport direct listener timed out");
+            tracing::debug!("ManagedTransport direct listener timed out or was cancelled");
             return;
         };
-        match server_read_preface(&mut s, Duration::from_secs(5)).await {
+        let preface = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            r = server_read_preface(&mut s, Duration::from_secs(5)) => r,
+        };
+        match preface {
             Ok(PrefaceRead::Ticket(t)) => {
                 if !constant_time_eq(&t, &ticket) {
                     let _ = server_write_preface_reply(&mut s, status::BAD_TICKET).await;
                     return;
                 }
                 if server_write_preface_reply(&mut s, status::OK).await.is_ok() {
-                    self.attach_server(s, info);
+                    self.attach_server(s, info, pending);
                 }
             }
             Ok(PrefaceRead::Reject(st)) => {
@@ -753,8 +1035,11 @@ impl Inner {
         }
     }
 
-    fn attach_server(self: &Arc<Self>, s: UnixStream, info: ConnectionInfo) {
+    fn attach_server(self: &Arc<Self>, s: UnixStream, info: ConnectionInfo, pending: PendingStream) {
         let Ok(node) = self.node() else { return };
+        if pending.cancel.is_cancelled() {
+            return;
+        }
         let (r, w) = s.into_split();
         let (conn, _rx) = StreamConnection::start(
             &node,
@@ -767,7 +1052,9 @@ impl Inner {
         );
         conn.set_connection_url(format!("{}:///", info.scheme));
         let c: Arc<dyn TransportConnection> = conn;
-        self.register_conn(&c, info);
+        if let Err(e) = self.register_conn(pending, &c, info) {
+            tracing::debug!("ManagedTransport incoming connection refused: {e}");
+        }
     }
 
     // -------------------------------------------------------------------------------------
@@ -793,65 +1080,90 @@ impl Inner {
         if !self.opts.role_client {
             return Err(RRError::connection("ManagedTransport member is not configured as a client"));
         }
-        let node = self.node()?;
         let link = self
             .link()
             .ok_or_else(|| RRError::connection("ManagedTransport not connected to broker"))?;
+        let session = self.session();
         let url_s = build_url(url);
-        let mut r = self.request(&link, &url_s, false).await?;
-        let mut mode = get_string(&r, "mode");
-        let mut stream = None;
-        if mode == modes::DIRECT {
-            match dial_direct(&get_string(&r, "address")).await {
-                Ok(s) => stream = Some(s),
-                Err(e) if retryable(&e) => {
-                    tracing::debug!("ManagedTransport direct listener not reachable, asking for relay mode");
-                    r = self.request(&link, &url_s, true).await?;
-                    mode = get_string(&r, "mode");
+        let r = self.request(&link, &url_s, false).await?;
+        match self.attempt_connection(&r, &session, url, local_endpoint).await {
+            Ok(c) => Ok(c),
+            Err(AttemptError::Failed(e)) => Err(e),
+            Err(AttemptError::Unreachable(_)) => {
+                tracing::debug!("ManagedTransport direct listener not reachable, asking for relay mode");
+                let r = self.request(&link, &url_s, true).await?;
+                match self.attempt_connection(&r, &session, url, local_endpoint).await {
+                    Ok(c) => Ok(c),
+                    Err(AttemptError::Failed(e) | AttemptError::Unreachable(e)) => Err(e),
                 }
-                Err(e) => return Err(RRError::connection(format!("ManagedTransport direct connect failed: {e}"))),
             }
         }
-        let mut s = match stream {
-            Some(s) => s,
-            None => {
-                if mode != modes::RELAY && mode != modes::DIRECT {
-                    return Err(RRError::protocol(format!("ManagedTransport unsupported mode \"{mode}\"")));
+    }
+
+    /// Set up the stream described by a `RequestTransportConnection` response.
+    async fn attempt_connection(
+        self: &Arc<Self>,
+        r: &MessageEntry,
+        session: &str,
+        url: &ParsedConnectionUrl,
+        local_endpoint: u32,
+    ) -> Result<Arc<dyn TransportConnection>, AttemptError> {
+        let node = self.node()?;
+        let mode = get_string(r, "mode");
+        if mode != modes::RELAY && mode != modes::DIRECT {
+            return Err(RRError::protocol(format!("ManagedTransport unsupported mode \"{mode}\"")).into());
+        }
+        let mut info = ConnectionInfo::from_entry(r, session, &mode, &url.scheme, true);
+        let pending = self.begin_stream(&info)?;
+        let cancel = pending.cancel.clone();
+        let setup = async {
+            let addr = get_string(r, "address");
+            let ticket = decode_ticket(&get_string(r, "ticket"))
+                .ok_or_else(|| RRError::protocol("ManagedTransport invalid ticket from broker"))?;
+            let dialed = if mode == modes::DIRECT {
+                dial_direct(&addr).await
+            } else {
+                UnixStream::connect(&addr).await
+            };
+            let mut s = dialed.map_err(|e| {
+                let err = RRError::connection(format!("ManagedTransport connect to {addr} failed: {e}"));
+                if mode == modes::DIRECT && retryable(&e) {
+                    AttemptError::Unreachable(err)
+                } else {
+                    AttemptError::Failed(err)
                 }
-                let addr = get_string(&r, "address");
-                let res = if mode == modes::DIRECT { dial_direct(&addr).await } else { UnixStream::connect(&addr).await };
-                res.map_err(|e| RRError::connection(format!("ManagedTransport connect to {addr} failed: {e}")))?
+            })?;
+            client_preface(&mut s, &ticket, Duration::from_secs(10)).await?;
+            let (rd, wr) = s.into_split();
+            let (conn, rx) = StreamConnection::start(
+                &node,
+                rd,
+                wr,
+                false,
+                local_endpoint,
+                self.scheme_static(&url.scheme),
+                self.opts.stream_config.clone(),
+            );
+            let mut guard = CloseOnDrop(Some(conn.clone()));
+            conn.client_handshake(rx, url.nodeid, &url.nodename).await?;
+            if info.peer_nodeid.is_some_and(|p| p != conn.remote_node_id()) {
+                return Err(
+                    RRError::connection("ManagedTransport peer identity does not match broker attestation").into(),
+                );
             }
+            guard.0 = None;
+            Ok::<_, AttemptError>(conn)
         };
-        let ticket = decode_ticket(&get_string(&r, "ticket"))
-            .ok_or_else(|| RRError::protocol("ManagedTransport invalid ticket from broker"))?;
-        client_preface(&mut s, &ticket, Duration::from_secs(10)).await?;
-        let mut info = ConnectionInfo::from_entry(&r, &mode, &url.scheme, true);
-        let (rd, wr) = s.into_split();
-        let (conn, rx) = StreamConnection::start(
-            &node,
-            rd,
-            wr,
-            false,
-            local_endpoint,
-            self.scheme_static(&url.scheme),
-            self.opts.stream_config.clone(),
-        );
-        if let Err(e) = conn.client_handshake(rx, url.nodeid, &url.nodename).await {
-            conn.close();
-            return Err(e);
-        }
+        let conn = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PendingStream::revoked_error().into()),
+            c = setup => c?,
+        };
         let remote = conn.remote_node_id();
-        if let Some(p) = info.peer_nodeid {
-            if p != remote {
-                conn.close();
-                return Err(RRError::connection("ManagedTransport peer identity does not match broker attestation"));
-            }
-        }
         info.remote_node_id = remote;
         let verified = info.is_verified().then_some(remote);
         let c: Arc<dyn TransportConnection> = Arc::new(ManagedClientConnection { inner: conn, verified });
-        self.register_conn(&c, info);
+        self.register_conn(pending, &c, info)?;
         Ok(c)
     }
 
@@ -950,7 +1262,7 @@ impl ControlHandler for Inner {
             ops::GET_LOCAL_NODE_SERVICES => me.local_node_services(&req),
             ops::CLOSE_CONNECTIONS => {
                 let ids = get_u32_array(&req, "connection_ids");
-                me.close_conns(|i| ids.contains(&i.connection_id));
+                me.revoke(&me.session(), &ids);
                 Ok(Vec::new())
             }
             _ => Err(RRError::member_not_found("Unknown ManagedNodeControl operation")),
@@ -970,6 +1282,7 @@ impl ControlHandler for Inner {
         };
         tracing::debug!("ManagedTransport lost broker connection");
         if close_direct {
+            me.cancel_pending();
             me.close_conns(|_| true);
         }
         if !me.closed.is_cancelled() {
