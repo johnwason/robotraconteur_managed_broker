@@ -96,10 +96,14 @@ impl BrokerBuilder {
         }
     }
 
+    /// Data socket for `relay` mode. Must be an absolute path. The default is next to the control
+    /// socket.
     pub fn data_path(mut self, p: impl Into<PathBuf>) -> Self {
         self.data_path = Some(p.into());
         self
     }
+    /// Private directory for `direct` listeners. Must be an absolute path. The default is next to
+    /// the control socket.
     pub fn listen_dir(mut self, p: impl Into<PathBuf>) -> Self {
         self.listen_dir = Some(p.into());
         self
@@ -142,11 +146,13 @@ impl BrokerBuilder {
         };
         let data_path = match self.data_path {
             Some(p) => p,
-            None => stem("-data.sock")?,
+            // Follows the control socket path, which may be relative
+            None => std::path::absolute(stem("-data.sock")?)?,
         };
+        check_absolute("Data socket", &data_path)?;
         let listen_dir = match self.listen_dir {
             Some(p) => p,
-            None => stem("-listen")?,
+            None => std::path::absolute(stem("-listen")?)?,
         };
         check_listen_dir(&listen_dir)?;
         std::fs::create_dir_all(&listen_dir)?;
@@ -175,9 +181,18 @@ impl BrokerBuilder {
     }
 }
 
+/// For paths sent to members, which use them from their own working directory.
+fn check_absolute(what: &str, p: &Path) -> RRResult<()> {
+    if !p.is_absolute() {
+        return Err(RRError::invalid_argument(format!("{what} {} is not an absolute path", p.display())));
+    }
+    Ok(())
+}
+
 /// Members append a separator and `<16 characters>.sock` to the listen directory, and the result
 /// must fit in `sun_path` (spec §3.2).
 fn check_listen_dir(p: &Path) -> RRResult<()> {
+    check_absolute("Listen directory", p)?;
     const MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 85 } else { 81 };
     if p.as_os_str().len() > MAX {
         return Err(RRError::system_resource(format!(

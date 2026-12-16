@@ -23,10 +23,11 @@ struct Cli {
     /// Control socket path (default: $XDG_RUNTIME_DIR/robotraconteur-managed-broker/broker.sock)
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Data socket path for relayed connections (default: next to the control socket)
+    /// Data socket for relay mode, an absolute path (default: next to the control socket)
     #[arg(long)]
     data_socket: Option<PathBuf>,
-    /// Private directory for direct-mode listeners (default: next to the control socket)
+    /// Private directory for direct-mode listeners, an absolute path (default: next to the control
+    /// socket)
     #[arg(long)]
     listen_dir: Option<PathBuf>,
     /// TOML configuration file

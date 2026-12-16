@@ -479,6 +479,30 @@ async fn ambiguous_url_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paths_sent_to_members_must_be_absolute() {
+    let dir = tempfile::Builder::new().prefix("rrb").tempdir_in("/tmp").unwrap();
+    let r = BrokerBuilder::new(dir.path().join("a.sock")).listen_dir("relative-listen").start().await;
+    assert_eq!(r.err().unwrap().name, "RobotRaconteur.InvalidArgument");
+    assert!(!std::path::Path::new("relative-listen").exists());
+    let r = BrokerBuilder::new(dir.path().join("a.sock")).data_path("relative-data.sock").start().await;
+    assert_eq!(r.err().unwrap().name, "RobotRaconteur.InvalidArgument");
+    assert!(!std::path::Path::new("relative-data.sock").exists());
+
+    // The defaults are absolute even if the control socket path is not
+    let dir = tempfile::Builder::new().prefix("rrb").tempdir_in(".").unwrap();
+    let path = std::path::Path::new(dir.path().file_name().unwrap()).join("b.sock");
+    assert!(path.is_relative());
+    let broker = BrokerBuilder::new(&path).start().await.unwrap();
+    assert!(broker.listen_dir().is_absolute());
+    assert!(broker.data_path().is_absolute());
+    let f = Fixture { _dir: dir, path, broker };
+    let (_s, _st) = server(&f, "managed_server", opts("server")).await;
+    let (c, ct) = client(&f).await;
+    let _ctx = ping(&c, "managed_server").await.unwrap();
+    assert_eq!(ct.connections()[0].mode, "direct");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn listen_dir_length() {
     let dir = tempfile::Builder::new().prefix("rrb").tempdir_in("/tmp").unwrap();
     let sized = |n: usize| {
