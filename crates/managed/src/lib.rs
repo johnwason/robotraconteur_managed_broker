@@ -428,6 +428,27 @@ impl ManagedTransport {
     pub fn broker_node_id(&self) -> Option<NodeID> {
         self.0.state.lock().unwrap().connect.as_ref().map(|c| c.broker_id)
     }
+    /// URL of a service on the broker's own node (the broker identity member, spec 4.1):
+    /// `<scheme>:///?nodeid=<broker NodeID>&service=<service>`, using the first accepted scheme.
+    /// Check the connection's attested peer NodeID against [`Self::broker_node_id`] to confirm
+    /// it reached the broker.
+    pub fn broker_service_url(&self, service: &str) -> RRResult<String> {
+        if service.is_empty() || !service.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+            return Err(RRError::invalid_argument("Invalid service name"));
+        }
+        let c = self
+            .0
+            .connect_info()
+            .ok_or_else(|| RRError::invalid_operation("ManagedTransport is not connected to a broker"))?;
+        let scheme = c
+            .schemes
+            .first()
+            .ok_or_else(|| RRError::invalid_operation("ManagedTransport is not connected to a broker"))?;
+        if c.broker_id.is_any() {
+            return Err(RRError::invalid_operation("ManagedTransport broker did not report a NodeID"));
+        }
+        Ok(format!("{scheme}:///?nodeid={}&service={service}", c.broker_id.to_string_no_braces()))
+    }
     /// Broker information about a data connection of this transport.
     pub fn connection_info(&self, c: &Arc<dyn TransportConnection>) -> Option<ConnectionInfo> {
         let k = conn_key(c);

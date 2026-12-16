@@ -63,6 +63,12 @@ let broker = BrokerBuilder::new(path)
     .await?;
 ```
 
+Broker identity (spec §4.1): `broker.attach_broker_identity(stream)` attaches the owner's own node,
+which is registered with the broker's NodeID; no other member may register it. A Rust node always
+has a NodeID, so set it first: `node.set_node_id(broker.broker_id())`. A policy can designate a
+member with `MemberGrant::broker_identity`. Clients use `ManagedTransport::broker_service_url(svc)`
+(Rust) or `GetBrokerServiceURL(svc)` (C++).
+
 ## Status
 
 Done: protocol crate, broker library (direct and broker modes, attestation,

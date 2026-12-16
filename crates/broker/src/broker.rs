@@ -383,14 +383,19 @@ impl Inner {
     // ---------------------------------------------------------------------------------------
     // Members
 
-    async fn accept_member(self: &Arc<Self>, mut s: UnixStream, inherited: bool) -> RRResult<u64> {
+    async fn accept_member(
+        self: &Arc<Self>,
+        mut s: UnixStream,
+        inherited: bool,
+        broker_identity: bool,
+    ) -> RRResult<u64> {
         let peer = s.peer_cred().ok().map(|c| PeerCred {
             uid: c.uid(),
             gid: c.gid(),
             pid: c.pid(),
         });
         let req = broker_read_handshake(&mut s, self.options.handshake_timeout).await?;
-        let r = self.join(&req, peer, inherited).await;
+        let r = self.join(&req, peer, inherited, broker_identity).await;
         let member_id = match &r {
             Ok((m, _)) => m.info().nodeid,
             Err(_) => NodeID::ANY,
@@ -433,6 +438,7 @@ impl Inner {
         req: &ManagedConnectRequest,
         peer: Option<PeerCred>,
         inherited: bool,
+        broker_identity: bool,
     ) -> RRResult<(Arc<Member>, ManagedConnectResponse)> {
         if req.version != CONTROL_VERSION {
             return Err(RRError::protocol("Unsupported version"));
@@ -465,7 +471,19 @@ impl Inner {
         }
         // A member keeps its own identity; otherwise it gets the requested or assigned one.
         // The response reports the registered identity for whatever the header lacked.
-        let nodeid = if !req.sender_node_id.is_any() {
+        // The broker identity member is registered with the broker's NodeID (spec 4.1).
+        let designated = broker_identity || grant.broker_identity;
+        let nodeid = if designated {
+            let requested = req.nodeid.as_ref().map(|s| s.parse::<NodeID>()).transpose()?;
+            if (!req.sender_node_id.is_any() && req.sender_node_id != self.broker_id)
+                || requested.is_some_and(|r| r != self.broker_id)
+            {
+                return Err(RRError::permission_denied(
+                    "The broker identity member must use the broker NodeID",
+                ));
+            }
+            self.broker_id
+        } else if !req.sender_node_id.is_any() {
             req.sender_node_id
         } else if let Some(s) = &req.nodeid {
             s.parse::<NodeID>()?
@@ -504,7 +522,11 @@ impl Inner {
             attrs: grant.attrs.clone(),
             service_nonce: String::new(),
             exclusive: grant.exclusive,
+            broker_identity: designated,
         };
+        if !designated && nodeid == self.broker_id {
+            return Err(RRError::node_id_in_use(&nodeid.to_string()));
+        }
         let m = {
             let mut st = self.state.lock().unwrap();
             for o in st.members.values() {
@@ -853,7 +875,7 @@ async fn control_accept_loop(w: Weak<Inner>, l: UnixListener, closed: Cancellati
         };
         let Some(b) = w.upgrade() else { return };
         tokio::spawn(async move {
-            let _ = b.accept_member(s, false).await;
+            let _ = b.accept_member(s, false, false).await;
         });
     }
 }
@@ -939,7 +961,20 @@ impl Broker {
     /// Attach a member on an already connected socket the broker trusts (e.g. a socketpair end
     /// handed to a child process). Returns the member id once the handshake completes.
     pub async fn attach_inherited(&self, s: UnixStream) -> RRResult<u64> {
-        self.0.accept_member(s, true).await
+        self.0.accept_member(s, true, false).await
+    }
+
+    /// Attach the broker identity member (spec 4.1) on an already connected socket the broker
+    /// trusts, such as a socketpair end used by the owner's own node. The member is registered
+    /// with the broker's NodeID; clients reach it at
+    /// `<scheme>:///?nodeid=<broker NodeID>&service=<name>`. Returns the member id.
+    pub async fn attach_broker_identity(&self, s: UnixStream) -> RRResult<u64> {
+        self.0.accept_member(s, true, true).await
+    }
+
+    /// The broker identity member, if one has joined.
+    pub fn broker_member(&self) -> Option<MemberInfo> {
+        self.find_member_by_id(self.0.broker_id)
     }
 
     /// Pull a member's service index (`GetLocalNodeServices`). Returns the raw response entry
@@ -1099,7 +1134,7 @@ impl Broker {
         let s = UnixStream::from_std(parent)?;
         let inner = self.0.clone();
         tokio::spawn(async move {
-            if let Err(e) = inner.accept_member(s, true).await {
+            if let Err(e) = inner.accept_member(s, true, false).await {
                 tracing::info!("Spawned member failed to attach: {e}");
             }
         });

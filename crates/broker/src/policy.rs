@@ -41,6 +41,9 @@ pub struct MemberGrant {
     pub principal: Option<String>,
     /// Attributes attached to the member and attested to its peers (`attr.<name>`).
     pub attrs: HashMap<String, String>,
+    /// Make this member the broker identity member (spec 4.1): it is registered with the
+    /// broker's NodeID and serves services on the broker's behalf. At most one member.
+    pub broker_identity: bool,
 }
 
 /// A joined member, as seen by the policy.
@@ -60,6 +63,8 @@ pub struct MemberInfo {
     pub attrs: HashMap<String, String>,
     pub service_nonce: String,
     pub exclusive: bool,
+    /// The broker identity member (registered with the broker's NodeID).
+    pub broker_identity: bool,
 }
 
 /// Data stream mode.
@@ -221,6 +226,7 @@ impl BrokerPolicy for DefaultPolicy {
             close_direct_on_broker_loss: self.close_direct_on_broker_loss,
             principal: join.peer.map(|p| format!("uid:{}", p.uid)),
             attrs: HashMap::new(),
+            broker_identity: false,
         })
     }
 

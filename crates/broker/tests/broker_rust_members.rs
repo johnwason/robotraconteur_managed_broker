@@ -489,3 +489,89 @@ async fn spawn_inherited_socket() {
     let st = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.unwrap().unwrap();
     assert!(st.success(), "child exit status {st:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_identity() {
+    use std::os::fd::IntoRawFd;
+    let f = broker().await;
+    let bid = f.broker.broker_id();
+
+    // An ordinary member may not register the broker's NodeID
+    let node = RobotRaconteurNode::new();
+    node.set_node_id(bid);
+    let t = ManagedTransport::new(&node, &f.path, &[SCHEME], opts("server")).unwrap();
+    let e = t.start().await.unwrap_err();
+    assert_eq!(e.name, "RobotRaconteur.NodeIDAlreadyInUse", "{e}");
+
+    let (c, ct) = client(&f).await;
+    let u = ct.broker_service_url("RobotRaconteurTestService").unwrap();
+    assert_eq!(
+        u,
+        format!("{SCHEME}:///?nodeid={}&service=RobotRaconteurTestService", bid.to_string_no_braces())
+    );
+    assert!(ct.broker_service_url("a&b").is_err());
+    // No broker identity member yet
+    assert!(c.connect_service(&u).await.is_err());
+
+    // The owner's node on a trusted socketpair: registered with the broker's NodeID
+    async fn designated(f: &Fixture, name: &str) -> (RobotRaconteurNode, RRResult<Arc<ManagedTransport>>) {
+        let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+        parent.set_nonblocking(true).unwrap();
+        let b = f.broker.clone();
+        let attach = tokio::spawn(async move {
+            b.attach_broker_identity(tokio::net::UnixStream::from_std(parent).unwrap())
+                .await
+        });
+        let node = RobotRaconteurNode::new();
+        node.set_node_name(name).unwrap();
+        // A Rust node always has a NodeID: the owner gives its node the broker's
+        node.set_node_id(f.broker.broker_id());
+        // SAFETY: a fresh socketpair end owned by nothing else
+        let t = unsafe { ManagedTransport::from_fd(&node, child.into_raw_fd(), &[SCHEME], opts("server")) }.unwrap();
+        node.register_transport(t.clone());
+        let r = t.start().await;
+        let a = attach.await.unwrap();
+        assert_eq!(r.is_ok(), a.is_ok());
+        (node, r.map(|_| t))
+    }
+    let (snode, st) = designated(&f, "broker_node").await;
+    st.unwrap();
+    service_test::register_test_services(&snode).unwrap();
+    assert_eq!(snode.node_id(), bid);
+    let bm = f.broker.broker_member().unwrap();
+    assert!(bm.broker_identity);
+    assert_eq!(bm.nodename, "broker_node");
+
+    let ctx = c.connect_service(&u).await.unwrap();
+    let infos = ct.peer_info(bid);
+    assert_eq!(infos.len(), 1);
+    assert!(infos[0].is_verified());
+    assert_eq!(infos[0].peer_nodeid, Some(bid));
+    ctx.close().await.ok();
+
+    // Only one broker identity member
+    let (_n2, r2) = designated(&f, "broker_node2").await;
+    let e = r2.err().unwrap();
+    assert_eq!(e.name, "RobotRaconteur.NodeIDAlreadyInUse", "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_identity_refuses_other_nodeid() {
+    let f = broker().await;
+    let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+    parent.set_nonblocking(true).unwrap();
+    let b = f.broker.clone();
+    let attach = tokio::spawn(async move {
+        b.attach_broker_identity(tokio::net::UnixStream::from_std(parent).unwrap())
+            .await
+    });
+    // A designated member that keeps another NodeID is refused
+    let node = RobotRaconteurNode::new();
+    use std::os::fd::IntoRawFd;
+    // SAFETY: a fresh socketpair end owned by nothing else
+    let t = unsafe { ManagedTransport::from_fd(&node, child.into_raw_fd(), &[SCHEME], opts("server")) }.unwrap();
+    let e = t.start().await.unwrap_err();
+    assert_eq!(e.name, "RobotRaconteur.PermissionDenied", "{e}");
+    assert!(attach.await.unwrap().is_err());
+    assert!(f.broker.broker_member().is_none());
+}
