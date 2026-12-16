@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub struct BrokerOptions {
     /// Mode of the control and data sockets.
     pub socket_mode: u32,
-    /// Timeout of broker → member transactions.
+    /// Timeout of broker → member requests.
     pub request_timeout: Duration,
     /// Timeout for a member to complete the handshake.
     pub handshake_timeout: Duration,
@@ -728,7 +728,7 @@ impl Inner {
                 inc.push(string_el("address", &data));
                 ret.push(string_el("ticket", &encode_ticket(&ta)));
                 ret.push(string_el("address", &data));
-                if let Err(e) = blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+                if let Err(e) = blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
                     self.drop_conn(conn_id);
                     return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
                 }
@@ -739,7 +739,7 @@ impl Inner {
                 inc.push(string_el("ticket", &t));
                 inc.push(string_el("listen_dir", &self.listen_dir.to_string_lossy()));
                 ret.push(string_el("ticket", &t));
-                let r = match blink.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+                let r = match blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
                     Ok(r) => r,
                     Err(e) => {
                         self.drop_conn(conn_id);
@@ -984,7 +984,7 @@ impl Broker {
             els.push(string_el("scheme", s));
         }
         m.link()?
-            .transaction(ops::GET_LOCAL_NODE_SERVICES, els, self.0.options.request_timeout)
+            .request(ops::GET_LOCAL_NODE_SERVICES, els, self.0.options.request_timeout)
             .await
     }
 
@@ -1013,7 +1013,7 @@ impl Broker {
         ];
         attestation_elements(peer, &mut inc);
         let timeout = inner.options.request_timeout;
-        if let Err(e) = link.transaction(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+        if let Err(e) = link.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
             inner.drop_conn(conn_id);
             return Err(e);
         }
@@ -1047,7 +1047,7 @@ impl Broker {
             if let Some(m) = inner.member(mid) {
                 if let Ok(l) = m.link() {
                     let _ = l
-                        .transaction(
+                        .request(
                             ops::CLOSE_CONNECTIONS,
                             vec![u32_array_el("connection_ids", &ids)],
                             inner.options.request_timeout,

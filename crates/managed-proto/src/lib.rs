@@ -5,7 +5,7 @@
 //! * message element helpers (strings, `uint32`, `string{list}`, `string{string}`);
 //! * the data stream preface (`RRMT`);
 //! * the control link: message format 2 framing, the `ManagedConnect` handshake and the
-//!   `ManagedNodeControl` transactions ([`ControlLink`]).
+//!   `ManagedNodeControl` requests ([`ControlLink`]).
 
 #![allow(clippy::result_large_err)]
 
@@ -30,7 +30,7 @@ pub const PREFACE_MAGIC: &[u8; 4] = b"RRMT";
 /// Ticket length limits in bytes.
 pub const MIN_TICKET_LEN: usize = 16;
 pub const MAX_TICKET_LEN: usize = 64;
-/// Service path of control transactions.
+/// Service path of control requests.
 pub const CONTROL_SERVICE_PATH: &str = "ManagedNodeControl";
 /// StreamOp member name of the handshake.
 pub const HANDSHAKE_OP: &str = "ManagedConnect";

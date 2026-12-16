@@ -575,7 +575,7 @@ impl Inner {
         let nonce = node.service_state_nonce();
         tokio::spawn(async move {
             let _ = link
-                .transaction(ops::SERVICES_CHANGED, vec![string_el("service_nonce", &nonce)], Duration::from_secs(10))
+                .request(ops::SERVICES_CHANGED, vec![string_el("service_nonce", &nonce)], Duration::from_secs(10))
                 .await;
         });
     }
@@ -778,7 +778,7 @@ impl Inner {
         if prefer_relay {
             els.push(string_el("prefer", modes::RELAY));
         }
-        link.transaction(ops::REQUEST_TRANSPORT_CONNECTION, els, Duration::from_secs(15))
+        link.request(ops::REQUEST_TRANSPORT_CONNECTION, els, Duration::from_secs(15))
             .await
     }
 
@@ -859,7 +859,7 @@ impl Inner {
         let Some(link) = self.link() else { return Vec::new() };
         let schemes = self.accepted_schemes();
         let r = match link
-            .transaction(ops::QUERY_NODES, vec![string_list_el("schemes", &schemes)], Duration::from_secs(10))
+            .request(ops::QUERY_NODES, vec![string_list_el("schemes", &schemes)], Duration::from_secs(10))
             .await
         {
             Ok(r) => r,

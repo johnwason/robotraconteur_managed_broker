@@ -1,5 +1,5 @@
-//! Control link after the handshake: `ManagedNodeControl` transactions in both directions plus
-//! heartbeats (spec §2.2, §2.4). Used by both the broker and the member.
+//! Control link after the handshake: `ManagedNodeControl` requests in both directions plus
+//! heartbeats (spec §2.2, §2.5). Used by both the broker and the member.
 
 use crate::elements::set_entry_error;
 use crate::handshake::{connection_test_ret, is_single, read_frame, write_frame, MAX_CONTROL_MESSAGE_SIZE};
@@ -167,7 +167,7 @@ impl ControlLink {
     }
 
     /// Send a request and wait for its response. Errors in the response are returned as `Err`.
-    pub async fn transaction(
+    pub async fn request(
         &self,
         op: &str,
         elements: Vec<MessageElement>,
@@ -205,7 +205,7 @@ impl ControlLink {
         Ok(e)
     }
 
-    /// Close the link. Outstanding transactions fail. Idempotent.
+    /// Close the link. Outstanding requests fail. Idempotent.
     pub fn close(self: &Arc<Self>) {
         if self.closed.is_cancelled() {
             return;
@@ -372,22 +372,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transactions_both_ways() {
+    async fn requests_both_ways() {
         let (a, b) = tokio::io::duplex(65536);
         let h: Arc<dyn ControlHandler> = Arc::new(Echo);
         let la = ControlLink::start(a, Arc::downgrade(&h), NodeID::ANY, String::new(), NodeID::ANY, Default::default());
         let lb = ControlLink::start(b, Arc::downgrade(&h), NodeID::ANY, String::new(), NodeID::ANY, Default::default());
         let r = la
-            .transaction("Echo", vec![string_el("v", "hello")], Duration::from_secs(1))
+            .request("Echo", vec![string_el("v", "hello")], Duration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(get_string(&r, "v"), "hello");
-        let r = lb.transaction("Echo", vec![string_el("v", "x")], Duration::from_secs(1)).await.unwrap();
+        let r = lb.request("Echo", vec![string_el("v", "x")], Duration::from_secs(1)).await.unwrap();
         assert_eq!(get_string(&r, "v"), "x");
-        let e = la.transaction("Nope", vec![], Duration::from_secs(1)).await.unwrap_err();
+        let e = la.request("Nope", vec![], Duration::from_secs(1)).await.unwrap_err();
         assert_eq!(e.name, "RobotRaconteur.MemberNotFound");
         lb.close();
-        let e = la.transaction("Echo", vec![], Duration::from_secs(1)).await.unwrap_err();
+        let e = la.request("Echo", vec![], Duration::from_secs(1)).await.unwrap_err();
         assert!(e.name == "RobotRaconteur.ConnectionError", "{e}");
         tokio::time::timeout(Duration::from_secs(1), la.closed_token().cancelled()).await.unwrap();
     }
