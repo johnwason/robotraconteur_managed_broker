@@ -160,7 +160,7 @@ impl BrokerBuilder {
             state: Mutex::new(State::default()),
             events,
             closed: CancellationToken::new(),
-            proxied_bytes: AtomicU64::new(0),
+            relayed_bytes: AtomicU64::new(0),
         });
         tokio::spawn(control_accept_loop(Arc::downgrade(&inner), control, inner.closed.clone()));
         tokio::spawn(data_accept_loop(Arc::downgrade(&inner), data, inner.closed.clone()));
@@ -206,7 +206,7 @@ struct Inner {
     state: Mutex<State>,
     events: broadcast::Sender<BrokerEvent>,
     closed: CancellationToken,
-    proxied_bytes: AtomicU64,
+    relayed_bytes: AtomicU64,
 }
 
 #[derive(Default)]
@@ -571,7 +571,7 @@ impl Inner {
         let m = {
             let mut st = self.state.lock().unwrap();
             let Some(m) = st.members.remove(&id) else { return };
-            // Forget connection records whose parties are both gone. Proxied streams keep their
+            // Forget connection records whose parties are both gone. Relayed streams keep their
             // own cancel token and end on their own.
             let live: Vec<u64> = st.members.keys().copied().collect();
             st.conns
@@ -664,7 +664,7 @@ impl Inner {
 
     async fn request_connection(self: &Arc<Self>, a: &Arc<Member>, req: &MessageEntry) -> RRResult<Vec<MessageElement>> {
         let url_s = get_string(req, "url");
-        let prefer_broker = get_string(req, "prefer") == modes::BROKER;
+        let prefer_relay = get_string(req, "prefer") == modes::RELAY;
         let url = parse_connection_url(&url_s)?;
         let ai = a.info();
         if !ai.role_client {
@@ -682,7 +682,7 @@ impl Inner {
                     let t = new_ticket_bytes(MIN_TICKET_LEN);
                     self.add_ticket(t.clone(), SlotKind::Takeover { conn_id, sink });
                     let mut ret = vec![
-                        string_el("mode", modes::BROKER),
+                        string_el("mode", modes::RELAY),
                         string_el("address", &self.data_path.to_string_lossy()),
                         string_el("ticket", &encode_ticket(&t)),
                         u32_el("connection_id", conn_id),
@@ -696,8 +696,8 @@ impl Inner {
         let bi = b.info();
         self.policy.authorize_connection(&ai, &bi, &url).await?;
         let mut mode = self.policy.choose_mode(&ai, &bi);
-        if prefer_broker || !bi.can_listen {
-            mode = Mode::Broker;
+        if prefer_relay || !bi.can_listen {
+            mode = Mode::Relay;
         }
         let blink = b.link()?;
         let (conn_id, cancel) = self.new_conn(ai.id, Some(bi.id));
@@ -713,7 +713,7 @@ impl Inner {
         let timeout = self.options.request_timeout;
 
         match mode {
-            Mode::Broker => {
+            Mode::Relay => {
                 let ta = new_ticket_bytes(MIN_TICKET_LEN);
                 let tb = new_ticket_bytes(MIN_TICKET_LEN);
                 let pair = Arc::new(ProxyPair {
@@ -799,7 +799,7 @@ impl Inner {
                     let conn_id = pair.conn_id;
                     let cancel = pair.cancel.clone();
                     tokio::spawn(async move {
-                        pump(x, y, cancel, &me.proxied_bytes).await;
+                        pump(x, y, cancel, &me.relayed_bytes).await;
                         me.state.lock().unwrap().conns.remove(&conn_id);
                     });
                 }
@@ -929,9 +929,9 @@ impl Broker {
     pub fn is_closed(&self) -> bool {
         self.0.closed.is_cancelled()
     }
-    /// Total bytes piped in `broker` mode.
-    pub fn proxied_bytes(&self) -> u64 {
-        self.0.proxied_bytes.load(Ordering::Relaxed)
+    /// Total bytes piped in `relay` mode.
+    pub fn relayed_bytes(&self) -> u64 {
+        self.0.relayed_bytes.load(Ordering::Relaxed)
     }
     pub fn subscribe(&self) -> broadcast::Receiver<BrokerEvent> {
         self.0.events.subscribe()
@@ -951,7 +951,7 @@ impl Broker {
     pub fn find_member_by_id(&self, id: NodeID) -> Option<MemberInfo> {
         self.members().into_iter().find(|m| m.nodeid == id)
     }
-    /// Number of tracked connections (proxied, pending and direct records).
+    /// Number of tracked connections (relayed, pending and direct records).
     pub fn connection_count(&self) -> usize {
         self.0.state.lock().unwrap().conns.len()
     }
@@ -989,7 +989,7 @@ impl Broker {
     }
 
     /// Open an incoming connection to a member on behalf of a scheme provider (e.g. a remote
-    /// mesh peer). The member dials back in `broker` mode; the returned stream carries Robot
+    /// mesh peer). The member dials back in `relay` mode; the returned stream carries Robot
     /// Raconteur framing in which the provider's remote side is the client and must send
     /// `CreateConnection`.
     pub async fn open_incoming(&self, member: u64, url: &str, peer: &Attestation) -> RRResult<(UnixStream, u32)> {
@@ -1005,7 +1005,7 @@ impl Broker {
         let (tx, rx) = oneshot::channel();
         inner.add_ticket(t.clone(), SlotKind::Incoming { sink: tx });
         let mut inc = vec![
-            string_el("mode", modes::BROKER),
+            string_el("mode", modes::RELAY),
             u32_el("connection_id", conn_id),
             string_el("url", url),
             string_el("ticket", &encode_ticket(&t)),
@@ -1026,7 +1026,7 @@ impl Broker {
         }
     }
 
-    /// Revoke connections: proxied streams are cut and both parties are told to close them
+    /// Revoke connections: relayed streams are cut and both parties are told to close them
     /// (`CloseConnections`).
     pub async fn revoke(&self, conn_ids: &[u32]) {
         let inner = &self.0;
@@ -1089,7 +1089,7 @@ impl Broker {
         )
     }
 
-    /// Stop accepting, close every member link and proxied stream, and remove the sockets.
+    /// Stop accepting, close every member link and relayed stream, and remove the sockets.
     pub fn close(&self) {
         self.0.close();
     }

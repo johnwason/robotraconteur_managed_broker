@@ -24,7 +24,7 @@ Depends on `~/scratch/rr_rust/robotraconteur_rust/crates/robotraconteur` by path
 cache in `.cargo-home` and builds with `-j2`. `NET=1 ./podman-cargo.sh "cargo fetch"` is the only
 step that needs the network.
 
-C++ interop (C++ ⇄ Rust broker ⇄ Rust members, direct and broker mode), after building the
+C++ interop (C++ ⇄ Rust broker ⇄ Rust members, direct and relay mode), after building the
 C++ test `robotraconteur_test_managed_transport` in `../build-mt`:
 
 ```
@@ -33,7 +33,7 @@ podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-quic-dev \
 ```
 
 Python, Java and .NET wrappers (Python <-> Python through the broker; Python, Java and .NET
-clients -> Rust test server, direct and broker mode), after a Release build of RR with
+clients -> Rust test server, direct and relay mode), after a Release build of RR with
 `BUILD_PYTHON3`, `BUILD_JAVA` and `BUILD_NET` in `../build-full`, using the `rr-racmesh-dev`
 image (`../container/Containerfile.dev`: SWIG 4.4.1, JDK, Mono):
 
@@ -71,7 +71,7 @@ member with `MemberGrant::broker_identity`. Clients use `ManagedTransport::broke
 
 ## Status
 
-Done: protocol crate, broker library (direct and broker modes, attestation,
+Done: protocol crate, broker library (direct and relay mode, attestation,
 revocation, broker loss/reconnect, scheme providers, spawn on inherited sockets), CLI, Rust member,
 Rust tests (full ported service test in both modes), C++ interop.
 

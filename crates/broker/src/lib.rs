@@ -3,7 +3,7 @@
 //! A broker serves one AF_UNIX control socket and one private namespace of members. Members are
 //! nodes running a ManagedTransport instance (C++ `RobotRaconteur::ManagedTransport`, or the
 //! Rust `robotraconteur-managed` crate). The broker routes Robot Raconteur connections between
-//! them, either `direct` (member to member, broker off the data path) or `broker` (proxied).
+//! them, either `direct` (member to member, broker off the data path) or `relay` (through the broker).
 //!
 //! ```no_run
 //! # async fn f() -> robotraconteur::RRResult<()> {

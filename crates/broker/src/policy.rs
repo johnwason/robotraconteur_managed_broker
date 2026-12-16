@@ -71,14 +71,14 @@ pub struct MemberInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Direct,
-    Broker,
+    Relay,
 }
 
 impl Mode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Mode::Direct => robotraconteur_managed_proto::modes::DIRECT,
-            Mode::Broker => robotraconteur_managed_proto::modes::BROKER,
+            Mode::Relay => robotraconteur_managed_proto::modes::RELAY,
         }
     }
 }
@@ -127,8 +127,8 @@ pub trait BrokerPolicy: Send + Sync + 'static {
         true
     }
 
-    /// Mode for a member↔member connection. The broker forces `Broker` when the target cannot
-    /// listen or the requester asked for `prefer=broker`, whatever this returns.
+    /// Mode for a member↔member connection. The broker forces `Relay` when the target cannot
+    /// listen or the requester asked for `prefer=relay`, whatever this returns.
     fn choose_mode(&self, _from: &MemberInfo, _to: &MemberInfo) -> Mode {
         Mode::Direct
     }
@@ -151,8 +151,8 @@ pub struct DefaultPolicy {
     pub close_direct_on_broker_loss: bool,
     /// Attest member identities as verified.
     pub attest_verified: bool,
-    /// Always use `broker` mode (e.g. for metering).
-    pub force_broker_mode: bool,
+    /// Always use `relay` mode (e.g. for metering).
+    pub force_relay: bool,
     /// Assign `<prefix><n>` to members that join without a node name.
     pub assign_nodename_prefix: Option<String>,
     /// Counter behind `assign_nodename_prefix` (shared by clones).
@@ -169,7 +169,7 @@ impl Default for DefaultPolicy {
             exclusive: false,
             close_direct_on_broker_loss: false,
             attest_verified: true,
-            force_broker_mode: false,
+            force_relay: false,
             assign_nodename_prefix: None,
             assigned: Default::default(),
         }
@@ -231,8 +231,8 @@ impl BrokerPolicy for DefaultPolicy {
     }
 
     fn choose_mode(&self, _from: &MemberInfo, _to: &MemberInfo) -> Mode {
-        if self.force_broker_mode {
-            Mode::Broker
+        if self.force_relay {
+            Mode::Relay
         } else {
             Mode::Direct
         }

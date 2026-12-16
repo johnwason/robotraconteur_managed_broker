@@ -1,6 +1,6 @@
 #!/bin/bash
 # Python, Java and .NET ManagedTransport wrappers <-> Rust broker and Rust test server,
-# in direct and broker mode.
+# in direct and relay mode.
 #
 # Run inside the rr-racmesh-dev image with the racmesh directory mounted at /work:
 #   podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-racmesh-dev \
@@ -40,10 +40,10 @@ run() {
 run "pytest test_managed_transport.py" env ROBOTRACONTEUR_TEST_MANAGED_BROKER="$BROKER" \
   python3 -m pytest -q -p no:cacheprovider "$SRC/test/python/RobotRaconteurTest/test_managed_transport.py"
 
-for MODE in direct broker; do
+for MODE in direct relay; do
   D=$(mktemp -d /tmp/rri-XXXXXX)
   EXTRA=""
-  [ "$MODE" = broker ] && EXTRA="--force-broker-mode"
+  [ "$MODE" = relay ] && EXTRA="--force-relay"
   RUST_LOG=info "$BROKER" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
   BPID=$!
   for i in $(seq 100); do [ -S "$D/broker.sock" ] && break; sleep 0.05; done

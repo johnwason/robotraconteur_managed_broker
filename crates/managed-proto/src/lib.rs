@@ -155,7 +155,7 @@ pub mod capabilities {
 /// Data stream modes.
 pub mod modes {
     pub const DIRECT: &str = "direct";
-    pub const BROKER: &str = "broker";
+    pub const RELAY: &str = "relay";
 }
 
 /// Preface status codes.

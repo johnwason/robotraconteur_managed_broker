@@ -10,10 +10,10 @@ use tokio::net::UnixStream;
 
 /// Where a provider routes a member's connection request.
 pub enum Resolution {
-    /// Route to this member (by broker member id) using the normal `direct`/`broker` modes.
+    /// Route to this member (by broker member id) using the normal `direct`/`relay` modes.
     Member(u64),
-    /// The provider takes the data stream itself (proxied mode). The broker gives the requester a
-    /// `broker` mode ticket and, once the requester has dialed and sent it, passes the stream to
+    /// The provider takes the data stream itself (relay mode). The broker gives the requester a
+    /// `relay` mode ticket and, once the requester has dialed and sent it, passes the stream to
     /// `sink`. The stream then carries ordinary Robot Raconteur framing, starting with the
     /// requester's `CreateConnection`.
     Takeover {

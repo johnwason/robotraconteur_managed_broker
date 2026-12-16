@@ -23,7 +23,7 @@ struct Cli {
     /// Control socket path (default: $XDG_RUNTIME_DIR/robotraconteur-broker/broker.sock)
     #[arg(long)]
     socket: Option<PathBuf>,
-    /// Data socket path for proxied connections (default: next to the control socket)
+    /// Data socket path for relayed connections (default: next to the control socket)
     #[arg(long)]
     data_socket: Option<PathBuf>,
     /// Private directory for direct-mode listeners (default: next to the control socket)
@@ -47,9 +47,9 @@ struct Cli {
     /// Members close direct connections when they lose the broker
     #[arg(long)]
     close_direct_on_broker_loss: bool,
-    /// Proxy every connection through the broker
+    /// Relay every connection through the broker
     #[arg(long)]
-    force_broker_mode: bool,
+    force_relay: bool,
     /// Do not attest member identities as verified
     #[arg(long)]
     no_attest: bool,
@@ -85,7 +85,7 @@ struct Config {
     schemes: Vec<String>,
     exclusive: Option<bool>,
     close_direct_on_broker_loss: Option<bool>,
-    force_broker_mode: Option<bool>,
+    force_relay: Option<bool>,
     attest: Option<bool>,
     allow_other_users: Option<bool>,
     nodename_prefix: Option<String>,
@@ -171,7 +171,7 @@ fn settings(cli: Cli) -> Result<Settings, String> {
         exclusive: cli.exclusive || cfg.exclusive.unwrap_or(false),
         close_direct_on_broker_loss: cli.close_direct_on_broker_loss || cfg.close_direct_on_broker_loss.unwrap_or(false),
         attest_verified: !cli.no_attest && cfg.attest.unwrap_or(true),
-        force_broker_mode: cli.force_broker_mode || cfg.force_broker_mode.unwrap_or(false),
+        force_relay: cli.force_relay || cfg.force_relay.unwrap_or(false),
         assign_nodename_prefix: cli.nodename_prefix.clone().or(cfg.nodename_prefix.clone()),
         ..Default::default()
     };

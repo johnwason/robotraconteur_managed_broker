@@ -49,7 +49,7 @@ pub struct ManagedTransportOptions {
     pub role_server: bool,
     /// Requested node name, used if the node has none.
     pub nodename: Option<String>,
-    /// `false` forces `broker` mode for incoming streams.
+    /// `false` forces `relay` mode for incoming streams.
     pub can_listen: bool,
     /// Reconnect a lost control link after this period (`None` disables).
     pub reconnect_period: Option<Duration>,
@@ -700,7 +700,7 @@ impl Inner {
                 tokio::spawn(async move { me.accept_direct(listener, p2, ticket, info).await });
                 Ok(vec![string_el("address", &path.to_string_lossy())])
             }
-            modes::BROKER => {
+            modes::RELAY => {
                 let addr = get_opt_string(req, "address")
                     .or(ci.data_address)
                     .ok_or_else(|| RRError::connection("ManagedTransport broker did not supply a data address"))?;
@@ -714,7 +714,7 @@ impl Inner {
                     .await;
                     match r {
                         Ok(s) => me.attach_server(s, info),
-                        Err(e) => tracing::debug!("ManagedTransport broker mode dial failed: {e}"),
+                        Err(e) => tracing::debug!("ManagedTransport relay mode dial failed: {e}"),
                     }
                 });
                 Ok(Vec::new())
@@ -773,10 +773,10 @@ impl Inner {
     // -------------------------------------------------------------------------------------
     // Outbound
 
-    async fn request(&self, link: &ControlLink, url: &str, prefer_broker: bool) -> RRResult<MessageEntry> {
+    async fn request(&self, link: &ControlLink, url: &str, prefer_relay: bool) -> RRResult<MessageEntry> {
         let mut els = vec![string_el("url", url)];
-        if prefer_broker {
-            els.push(string_el("prefer", modes::BROKER));
+        if prefer_relay {
+            els.push(string_el("prefer", modes::RELAY));
         }
         link.transaction(ops::REQUEST_TRANSPORT_CONNECTION, els, Duration::from_secs(15))
             .await
@@ -805,7 +805,7 @@ impl Inner {
             match dial_direct(&get_string(&r, "address")).await {
                 Ok(s) => stream = Some(s),
                 Err(e) if retryable(&e) => {
-                    tracing::debug!("ManagedTransport direct listener not reachable, asking for broker mode");
+                    tracing::debug!("ManagedTransport direct listener not reachable, asking for relay mode");
                     r = self.request(&link, &url_s, true).await?;
                     mode = get_string(&r, "mode");
                 }
@@ -815,7 +815,7 @@ impl Inner {
         let mut s = match stream {
             Some(s) => s,
             None => {
-                if mode != modes::BROKER && mode != modes::DIRECT {
+                if mode != modes::RELAY && mode != modes::DIRECT {
                     return Err(RRError::protocol(format!("ManagedTransport unsupported mode \"{mode}\"")));
                 }
                 let addr = get_string(&r, "address");

@@ -118,7 +118,7 @@ async fn full_test_direct() {
     let (_s, st) = server(&f, "managed_server", opts("server")).await;
     let (c, ct) = client(&f).await;
     full_test(&c, "managed_server").await;
-    assert_eq!(f.broker.proxied_bytes(), 0, "direct mode must not pass through the broker");
+    assert_eq!(f.broker.relayed_bytes(), 0, "direct mode must not pass through the broker");
     let _ctx = ping(&c, "managed_server").await.unwrap();
     let infos = ct.connections();
     assert!(!infos.is_empty());
@@ -144,10 +144,10 @@ impl ListenUrls for ManagedTransport {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_test_broker_mode() {
+async fn full_test_relay_mode() {
     let f = broker_with(
         DefaultPolicy {
-            force_broker_mode: true,
+            force_relay: true,
             ..Default::default()
         },
         BrokerOptions::default(),
@@ -156,12 +156,12 @@ async fn full_test_broker_mode() {
     let (_s, _) = server(&f, "managed_server", opts("server")).await;
     let (c, ct) = client(&f).await;
     full_test(&c, "managed_server").await;
-    assert!(f.broker.proxied_bytes() > 0);
-    assert!(ct.connections().iter().all(|i| i.mode == "broker"));
+    assert!(f.broker.relayed_bytes() > 0);
+    assert!(ct.connections().iter().all(|i| i.mode == "relay"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cannot_listen_uses_broker_mode() {
+async fn cannot_listen_uses_relay_mode() {
     let f = broker().await;
     let mut o = opts("server");
     o.can_listen = false;
@@ -169,8 +169,8 @@ async fn cannot_listen_uses_broker_mode() {
     let (c, ct) = client(&f).await;
     let ctx = ping(&c, "managed_server").await.unwrap();
     let _ = ctx;
-    assert!(f.broker.proxied_bytes() > 0);
-    assert_eq!(ct.connections()[0].mode, "broker");
+    assert!(f.broker.relayed_bytes() > 0);
+    assert_eq!(ct.connections()[0].mode, "relay");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -265,10 +265,10 @@ async fn token_and_identity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocation() {
-    for force_broker in [false, true] {
+    for relay in [false, true] {
         let f = broker_with(
             DefaultPolicy {
-                force_broker_mode: force_broker,
+                force_relay: relay,
                 ..Default::default()
             },
             BrokerOptions::default(),
@@ -284,7 +284,7 @@ async fn revocation() {
         let tok = ctx.closed_token();
         tokio::time::timeout(Duration::from_secs(5), tok.cancelled())
             .await
-            .unwrap_or_else(|_| panic!("revoked connection still open (broker mode {force_broker})"));
+            .unwrap_or_else(|_| panic!("revoked connection still open (relay mode {relay})"));
     }
 }
 
@@ -415,7 +415,7 @@ async fn scheme_provider_takeover_and_open_incoming() {
         .unwrap();
     assert_eq!(ctx.remote_node_id(), s.node_id());
     let info = &ct.connections()[0];
-    assert_eq!(info.mode, "broker");
+    assert_eq!(info.mode, "relay");
     assert!(!info.is_verified());
     let sinfo = st.peer_info(c.node_id());
     assert_eq!(sinfo[0].peer_username, "remote-user");

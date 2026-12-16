@@ -1,5 +1,5 @@
 #!/bin/bash
-# C++ members <-> Rust broker (and Rust members), in direct and broker mode.
+# C++ members <-> Rust broker (and Rust members), in direct and relay mode.
 #
 # Run inside the rr-quic-dev image with the racmesh directory mounted at /work:
 #   podman run --rm --network=none -v ~/scratch/racmesh:/work:Z rr-quic-dev \
@@ -15,10 +15,10 @@ SCHEME=rr+workers
 BROKER=${BROKER:-$RB/robotraconteur-broker}
 echo "broker: $BROKER"
 fail=0
-for MODE in direct broker; do
+for MODE in direct relay; do
   D=$(mktemp -d /tmp/rri-XXXXXX)
   EXTRA=""
-  [ "$MODE" = broker ] && EXTRA="--force-broker-mode"
+  [ "$MODE" = relay ] && EXTRA="--force-relay"
   RUST_LOG=info "$BROKER" --socket "$D/broker.sock" --scheme $SCHEME $EXTRA 2> "$D/broker.log" &
   BPID=$!
   for i in $(seq 100); do [ -S "$D/broker.sock" ] && break; sleep 0.05; done
