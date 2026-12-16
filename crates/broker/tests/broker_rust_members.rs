@@ -351,6 +351,155 @@ async fn revocation_of_pending_direct_stream() {
     raw.close();
 }
 
+/// A client member that claims another NodeID on the stream than the one it registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_checks_client_nodeid() {
+    use robotraconteur::message::{read_message, write_message, Message, MessageEntryType};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn send(s: &mut tokio::net::UnixStream, id: robotraconteur::NodeID, t: MessageEntryType, name: &str) -> bool {
+        let mut m = Message::new();
+        m.header.sender_node_id = id;
+        m.header.sender_endpoint = 1234;
+        let e = m.add_entry(t, name);
+        if t == MessageEntryType::ConnectClient {
+            e.service_path = "RobotRaconteurTestService".into();
+        }
+        let _ = s.write_all(&write_message(&m, 2).unwrap()).await;
+        let mut b = vec![0u8; 8];
+        // The server closes the stream, or answers
+        match tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b)).await.expect("no answer") {
+            Err(_) => false,
+            Ok(_) => {
+                let n = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+                b.resize(n, 0);
+                s.read_exact(&mut b[8..]).await.unwrap();
+                read_message(&b).unwrap();
+                true
+            }
+        }
+    }
+
+    for relay in [false, true] {
+        let f = broker_with(DefaultPolicy { force_relay: relay, ..Default::default() }, BrokerOptions::default()).await;
+        let (_s, _st) = server(&f, "managed_server", opts("server")).await;
+        let raw = raw_client(&f).await;
+        let me = f.broker.members().into_iter().find(|m| !m.role_server).unwrap().nodeid;
+        let other = robotraconteur::NodeID::new_random();
+        let open = || async {
+            let r = raw
+                .request(
+                    proto::ops::REQUEST_TRANSPORT_CONNECTION,
+                    vec![proto::string_el("url", &url("managed_server", "RobotRaconteurTestService"))],
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            let mut s = tokio::net::UnixStream::connect(proto::get_string(&r, "address")).await.unwrap();
+            let ticket = proto::decode_ticket(&proto::get_string(&r, "ticket")).unwrap();
+            proto::client_preface(&mut s, &ticket, Duration::from_secs(5)).await.unwrap();
+            s
+        };
+        const CREATE: &str = "CreateConnection";
+        let mut s = open().await;
+        assert!(send(&mut s, me, MessageEntryType::StreamOp, CREATE).await);
+        assert!(send(&mut s, me, MessageEntryType::ConnectClient, "").await);
+        // Another NodeID in CreateConnection, and after it
+        assert!(!send(&mut open().await, other, MessageEntryType::StreamOp, CREATE).await);
+        let mut s = open().await;
+        assert!(send(&mut s, me, MessageEntryType::StreamOp, CREATE).await);
+        assert!(!send(&mut s, other, MessageEntryType::ConnectClient, "").await);
+        raw.close();
+    }
+}
+
+/// Gives the node a name while the broker handles its handshake, as a second broker could.
+struct RenamingPolicy {
+    inner: DefaultPolicy,
+    node: RobotRaconteurNode,
+    joins: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait]
+impl BrokerPolicy for RenamingPolicy {
+    async fn authenticate(&self, join: &MemberJoinInfo) -> RRResult<MemberGrant> {
+        if self.joins.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.node.set_node_name("gained_name")?;
+        }
+        self.inner.authenticate(join).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_gained_during_handshake() {
+    use std::os::fd::IntoRawFd;
+    let dir = tempfile::Builder::new().prefix("rrb").tempdir_in("/tmp").unwrap();
+    for inherited in [false, true] {
+        let path = dir.path().join(format!("b{inherited}.sock"));
+        let node = RobotRaconteurNode::new();
+        let policy = Arc::new(RenamingPolicy {
+            inner: DefaultPolicy { assign_nodename_prefix: Some("worker".into()), ..Default::default() },
+            node: node.clone(),
+            joins: Default::default(),
+        });
+        let broker = BrokerBuilder::new(&path).policy(policy.clone()).start().await.unwrap();
+        if inherited {
+            // Cannot repeat the handshake
+            let s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            // SAFETY: a fresh socket owned by nothing else
+            let t = unsafe { ManagedTransport::from_fd(&node, s.into_raw_fd(), &[SCHEME], opts("server")) }.unwrap();
+            assert!(t.start().await.is_err());
+            continue;
+        }
+        let t = ManagedTransport::new(&node, &path, &[SCHEME], opts("server")).unwrap();
+        t.start().await.unwrap();
+        assert_eq!(policy.joins.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(node.node_name(), "gained_name");
+        assert_eq!(broker.find_member_by_name("gained_name").unwrap().nodeid, node.node_id());
+        wait_for(|| broker.members().len() == 1, "the first registration to end").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ambiguous_url_is_refused() {
+    let f = broker().await;
+    let (_s1, st1) = server(&f, "server_a", opts("server")).await;
+    let (c, _ct) = client(&f).await;
+    let any = format!("{SCHEME}:///?service=RobotRaconteurTestService");
+    // One match is enough
+    c.connect_service(&any).await.unwrap();
+    let (_s2, _st2) = server(&f, "server_b", opts("server")).await;
+    let e = c.connect_service(&any).await.unwrap_err();
+    assert_eq!(e.name, "RobotRaconteur.InvalidArgument", "{e}");
+    ping(&c, "server_a").await.unwrap();
+    use robotraconteur::transport::Transport;
+    Transport::close(&*st1);
+    wait_for(|| f.broker.find_member_by_name("server_a").is_none(), "server_a to leave").await;
+    c.connect_service(&any).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listen_dir_length() {
+    let dir = tempfile::Builder::new().prefix("rrb").tempdir_in("/tmp").unwrap();
+    let sized = |n: usize| {
+        let base = dir.path().as_os_str().len() + 1;
+        dir.path().join("d".repeat(n - base))
+    };
+    let too_long = sized(86);
+    let r = BrokerBuilder::new(dir.path().join("a.sock")).listen_dir(&too_long).start().await;
+    assert!(r.is_err());
+    assert!(!too_long.exists());
+
+    // The longest allowed directory works
+    let path = dir.path().join("b.sock");
+    let broker = BrokerBuilder::new(&path).listen_dir(sized(85)).start().await.unwrap();
+    let f = Fixture { _dir: dir, path, broker };
+    let (_s, _st) = server(&f, "managed_server", opts("server")).await;
+    let (c, ct) = client(&f).await;
+    let _ctx = ping(&c, "managed_server").await.unwrap();
+    assert_eq!(ct.connections()[0].mode, "direct");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_records_end_with_the_stream() {
     let f = broker().await;

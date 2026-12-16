@@ -148,6 +148,7 @@ impl BrokerBuilder {
             Some(p) => p,
             None => stem("-listen")?,
         };
+        check_listen_dir(&listen_dir)?;
         std::fs::create_dir_all(&listen_dir)?;
         std::fs::set_permissions(&listen_dir, std::fs::Permissions::from_mode(0o700))?;
         let data = bind_socket(&data_path, mode).await?;
@@ -172,6 +173,20 @@ impl BrokerBuilder {
         tokio::spawn(ticket_reaper(Arc::downgrade(&inner), inner.closed.clone()));
         Ok(Broker(inner))
     }
+}
+
+/// Members append a separator and `<16 characters>.sock` to the listen directory, and the result
+/// must fit in `sun_path` (spec §3.2).
+fn check_listen_dir(p: &Path) -> RRResult<()> {
+    const MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 85 } else { 81 };
+    if p.as_os_str().len() > MAX {
+        return Err(RRError::system_resource(format!(
+            "Listen directory {} is too long: {} bytes, the limit is {MAX}",
+            p.display(),
+            p.as_os_str().len()
+        )));
+    }
+    Ok(())
 }
 
 async fn bind_socket(p: &Path, mode: u32) -> RRResult<UnixListener> {
@@ -793,12 +808,11 @@ impl Inner {
         ])
     }
 
+    /// The one member that matches `url`, among those `me` may see.
     fn find_target(&self, me: &MemberInfo, url: &ParsedConnectionUrl) -> RRResult<Arc<Member>> {
         let st = self.state.lock().unwrap();
-        let mut ids: Vec<&u64> = st.members.keys().collect();
-        ids.sort();
-        for id in ids {
-            let o = &st.members[id];
+        let mut found: Option<&Arc<Member>> = None;
+        for o in st.members.values() {
             let i = o.info.lock().unwrap();
             if i.id == me.id || !i.role_server || !i.schemes.contains(&url.scheme) {
                 continue;
@@ -812,9 +826,13 @@ impl Inner {
             if !self.policy.can_discover(me, &i) {
                 continue;
             }
-            return Ok(o.clone());
+            if found.replace(o).is_some() {
+                return Err(RRError::invalid_argument(
+                    "The URL matches more than one member, add a nodeid or nodename",
+                ));
+            }
         }
-        Err(RRError::node_not_found("Node not found"))
+        found.cloned().ok_or_else(|| RRError::node_not_found("Node not found"))
     }
 
     async fn request_connection(self: &Arc<Self>, a: &Arc<Member>, req: &MessageEntry) -> RRResult<Vec<MessageElement>> {

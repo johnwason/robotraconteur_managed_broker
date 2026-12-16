@@ -22,6 +22,8 @@
 
 #![allow(clippy::result_large_err)]
 
+mod peer_check;
+
 use async_trait::async_trait;
 use robotraconteur::discovery::{NodeDiscoveryInfo, NodeDiscoveryInfoUrl};
 use robotraconteur::message::{MessageElement, MessageEntry};
@@ -169,20 +171,32 @@ impl ConnectionInfo {
         m
     }
 
-    fn from_entry(e: &MessageEntry, session: &str, mode: &str, scheme: &str, outbound: bool) -> ConnectionInfo {
-        ConnectionInfo {
+    fn from_entry(
+        e: &MessageEntry,
+        session: &str,
+        mode: &str,
+        scheme: &str,
+        outbound: bool,
+    ) -> RRResult<ConnectionInfo> {
+        // Not ignored if malformed: the peer would go unchecked
+        let peer_nodeid = get_opt_string(e, "peer_nodeid")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<NodeID>())
+            .transpose()?
+            .filter(|p| !p.is_any());
+        Ok(ConnectionInfo {
             mode: mode.to_string(),
             scheme: scheme.to_string(),
             connection_id: get_u32(e, "connection_id", 0),
             session: session.to_string(),
             outbound,
             attested_verified: get_u32(e, "verified", 0) != 0,
-            peer_nodeid: get_opt_string(e, "peer_nodeid").and_then(|s| s.parse().ok()),
+            peer_nodeid,
             peer_nodename: get_string(e, "peer_nodename"),
             peer_username: get_string(e, "peer_username"),
             attrs: get_string_map(e, "attrs"),
             remote_node_id: NodeID::ANY,
-        }
+        })
     }
 }
 
@@ -599,6 +613,14 @@ impl Inner {
     fn accepted_schemes(&self) -> Vec<String> {
         self.connect_info().map(|c| c.schemes).unwrap_or_default()
     }
+    /// `scheme` if the broker accepted it, otherwise the first accepted scheme.
+    fn select_accepted_scheme(&self, scheme: Option<String>) -> String {
+        let accepted = self.accepted_schemes();
+        scheme
+            .filter(|s| accepted.contains(s))
+            .or_else(|| accepted.into_iter().next())
+            .unwrap_or_else(|| self.schemes[0].clone())
+    }
     fn scheme_static(&self, s: &str) -> &'static str {
         self.schemes_static
             .iter()
@@ -612,6 +634,69 @@ impl Inner {
             return Err(RRError::invalid_operation("ManagedTransport closed"));
         }
         let node = self.node()?;
+        let (s, resp) = self.handshake(&node).await?;
+        // Requests can arrive as soon as the link starts, so install the broker's answer first
+        let resumed = self.begin_session(resp.session.as_deref());
+        let broker_id = resp.broker_id;
+        self.state.lock().unwrap().connect = Some(resp);
+        let me: Arc<Inner> = self.clone();
+        let h: Arc<dyn ControlHandler> = me;
+        let link = ControlLink::start(
+            s,
+            Arc::downgrade(&h),
+            node.node_id(),
+            node.node_name(),
+            broker_id,
+            ControlLinkConfig::default(),
+        );
+        self.state.lock().unwrap().link = Some(link.clone());
+        if self.closed.is_cancelled() {
+            link.close();
+            return Err(RRError::invalid_operation("ManagedTransport closed"));
+        }
+        if resumed {
+            self.send_connections_resumed(&link);
+        }
+        self.send_services_changed();
+        Ok(())
+    }
+
+    /// Connect and do the `ManagedConnect` handshake. Repeats it if the node's identity changed
+    /// meanwhile, for example because another broker assigned one (spec §2.3).
+    async fn handshake(&self, node: &RobotRaconteurNode) -> RRResult<(UnixStream, ManagedConnectResponse)> {
+        const MAX_RETRIES: u32 = 6;
+        let mut retries = 0;
+        loop {
+            let err = match self.handshake_once(node).await {
+                Ok((s, resp, true)) => return Ok((s, resp)),
+                Ok((_, _, false)) => RRError::connection(
+                    "ManagedTransport broker registered this node with an identity that is not the node's",
+                ),
+                // The broker may not have removed the first registration yet
+                Err(e)
+                    if retries > 0
+                        && (e.name == "RobotRaconteur.NodeIDAlreadyInUse"
+                            || e.name == "RobotRaconteur.NodeNameAlreadyInUse") =>
+                {
+                    e
+                }
+                Err(e) => return Err(e),
+            };
+            if retries >= MAX_RETRIES || !matches!(self.target, Target::Path(_)) {
+                return Err(err);
+            }
+            tracing::debug!("ManagedTransport repeating the broker handshake: {err}");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25 << retries)) => {}
+                _ = self.closed.cancelled() => return Err(RRError::invalid_operation("ManagedTransport closed")),
+            }
+            retries += 1;
+        }
+    }
+
+    /// One handshake. The flag is false if the broker registered an identity that the node does not
+    /// have.
+    async fn handshake_once(&self, node: &RobotRaconteurNode) -> RRResult<(UnixStream, ManagedConnectResponse, bool)> {
         let mut s = match &self.target {
             Target::Path(p) => UnixStream::connect(p).await.map_err(|e| {
                 RRError::connection(format!("Could not connect to broker {}: {e}", p.display()))
@@ -642,35 +727,22 @@ impl Inner {
         if resp.schemes.is_empty() {
             return Err(RRError::connection("Broker accepted no schemes"));
         }
-        if node.node_name().is_empty() {
+        let registered = match &resp.nodeid {
+            Some(i) => i.parse::<NodeID>()?,
+            None => req.sender_node_id,
+        };
+        if registered != node.node_id() {
+            return Ok((s, resp, false));
+        }
+        let name = node.node_name();
+        if name.is_empty() {
             if let Some(n) = resp.nodename.clone().or_else(|| self.opts.nodename.clone()) {
                 node.set_node_name(&n)?;
             }
+        } else if resp.nodename.as_ref().is_some_and(|n| *n != name) {
+            return Ok((s, resp, false));
         }
-        // Requests can arrive as soon as the link starts, so install the broker's answer first
-        let resumed = self.begin_session(resp.session.as_deref());
-        let broker_id = resp.broker_id;
-        self.state.lock().unwrap().connect = Some(resp);
-        let me: Arc<Inner> = self.clone();
-        let h: Arc<dyn ControlHandler> = me;
-        let link = ControlLink::start(
-            s,
-            Arc::downgrade(&h),
-            node.node_id(),
-            node.node_name(),
-            broker_id,
-            ControlLinkConfig::default(),
-        );
-        self.state.lock().unwrap().link = Some(link.clone());
-        if self.closed.is_cancelled() {
-            link.close();
-            return Err(RRError::invalid_operation("ManagedTransport closed"));
-        }
-        if resumed {
-            self.send_connections_resumed(&link);
-        }
-        self.send_services_changed();
-        Ok(())
+        Ok((s, resp, true))
     }
 
     /// Switch to the broker session of a new control link. True if it is the one before.
@@ -925,10 +997,9 @@ impl Inner {
         let url = get_string(req, "url");
         let scheme = robotraconteur::transport::parse_connection_url(&url)
             .ok()
-            .map(|u| u.scheme)
-            .filter(|s| self.schemes.contains(s))
-            .unwrap_or_else(|| self.schemes[0].clone());
-        let info = ConnectionInfo::from_entry(req, &self.session(), &mode, &scheme, false);
+            .map(|u| u.scheme);
+        let scheme = self.select_accepted_scheme(scheme);
+        let info = ConnectionInfo::from_entry(req, &self.session(), &mode, &scheme, false)?;
         let ci = self.connect_info().unwrap_or_default();
         match mode.as_str() {
             modes::DIRECT => {
@@ -1043,7 +1114,7 @@ impl Inner {
         let (r, w) = s.into_split();
         let (conn, _rx) = StreamConnection::start(
             &node,
-            r,
+            peer_check::PeerCheckedReader::new(r, info.peer_nodeid),
             w,
             true,
             0,
@@ -1113,7 +1184,7 @@ impl Inner {
         if mode != modes::RELAY && mode != modes::DIRECT {
             return Err(RRError::protocol(format!("ManagedTransport unsupported mode \"{mode}\"")).into());
         }
-        let mut info = ConnectionInfo::from_entry(r, session, &mode, &url.scheme, true);
+        let mut info = ConnectionInfo::from_entry(r, session, &mode, &url.scheme, true)?;
         let pending = self.begin_stream(&info)?;
         let cancel = pending.cancel.clone();
         let setup = async {
@@ -1214,10 +1285,7 @@ impl Inner {
         use robotraconteur::generated::RobotRaconteurServiceIndex as idx;
         use robotraconteur::value::{pack_map_int32, pack_structure, RRValue};
         let node = self.node()?;
-        let scheme = get_opt_string(req, "scheme")
-            .filter(|s| self.schemes.contains(s))
-            .or_else(|| self.accepted_schemes().into_iter().next())
-            .unwrap_or_else(|| self.schemes[0].clone());
+        let scheme = self.select_accepted_scheme(get_opt_string(req, "scheme"));
         let base_url = format!("{scheme}:///");
         let node_id = node.node_id().to_string_no_braces();
         let mut out: HashMap<i32, idx::ServiceInfo> = HashMap::new();
