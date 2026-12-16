@@ -1,5 +1,5 @@
 //! Wire protocol of the Robot Raconteur **ManagedTransport** (spec: `managed_transport.md`,
-//! protocol version 1). Shared by the broker library and the Rust member.
+//! control protocol V1, preface V1). Shared by the broker library and the Rust member.
 //!
 //! * constants, scheme rules and tickets;
 //! * message element helpers (strings, `uint32`, `string{list}`, `string{string}`);
@@ -21,10 +21,10 @@ pub use preface::*;
 
 use rand::RngCore;
 
-/// Control protocol version (handshake `version` element).
-pub const CONTROL_VERSION: u32 = 1;
-/// Data stream preface version.
-pub const PREFACE_VERSION: u16 = 1;
+/// Data stream preface versions, as a bit mask (spec §3.1).
+pub const PREFACE_V1: u16 = 0x0001;
+/// Preface versions this implementation supports.
+pub const SUPPORTED_PREFACE_VERSIONS: u16 = PREFACE_V1;
 /// Data stream preface magic.
 pub const PREFACE_MAGIC: &[u8; 4] = b"RRMT";
 /// Ticket length limits in bytes.
@@ -51,10 +51,105 @@ pub mod flags {
     pub const CLOSE_DIRECT_ON_BROKER_LOSS: &str = "close_direct_on_broker_loss";
 }
 
-/// Member capabilities.
+/// Handshake capability codes (spec §2.4): a page in the top 12 bits ORed with feature bits,
+/// as for `CreateConnection` (`TransportCapabilityCode_*`).
 pub mod capabilities {
-    pub const CAN_LISTEN: &str = "can_listen";
-    pub const FDPASS: &str = "fdpass";
+    use robotraconteur::{RRError, RRResult};
+
+    pub const PAGE_MASK: u32 = 0xFFF0_0000;
+
+    /// Control page: one bit per control protocol version.
+    pub const CONTROL_PAGE: u32 = 0x1000_0000;
+    pub const CONTROL_V1: u32 = 0x0000_0001;
+    /// Control protocol versions this implementation supports.
+    pub const SUPPORTED_CONTROL_VERSIONS: u32 = CONTROL_V1;
+
+    /// Member page: member features.
+    pub const MEMBER_PAGE: u32 = 0x1010_0000;
+    pub const CAN_LISTEN: u32 = 0x0000_0001;
+    pub const FDPASS: u32 = 0x0000_0002;
+    /// Member features this implementation recognises.
+    pub const KNOWN_MEMBER_CAPABILITIES: u32 = CAN_LISTEN | FDPASS;
+
+    /// The bits of `page` in `caps` (repeated pages are ORed), 0 if absent.
+    pub fn page_bits(caps: &[u32], page: u32) -> u32 {
+        caps.iter()
+            .filter(|c| *c & PAGE_MASK == page)
+            .fold(0, |a, c| a | (c & !PAGE_MASK))
+    }
+
+    /// The highest bit set in a version mask, 0 if none.
+    pub fn select_highest_version(versions: u32) -> u32 {
+        if versions == 0 {
+            0
+        } else {
+            1 << (31 - versions.leading_zeros())
+        }
+    }
+
+    /// The capabilities a member offers: every supported control version, plus its features.
+    pub fn member_offer(member_bits: u32) -> Vec<u32> {
+        let mut c = vec![CONTROL_PAGE | SUPPORTED_CONTROL_VERSIONS];
+        if member_bits != 0 {
+            c.push(MEMBER_PAGE | member_bits);
+        }
+        c
+    }
+
+    /// Broker side: negotiate against a member's offer. Returns the answer, with the selected
+    /// control version and the recognised member bits, or a protocol error if no control
+    /// version is shared.
+    pub fn broker_answer(offer: &[u32]) -> RRResult<Vec<u32>> {
+        let v = select_highest_version(page_bits(offer, CONTROL_PAGE) & SUPPORTED_CONTROL_VERSIONS);
+        if v == 0 {
+            return Err(RRError::protocol("Unsupported version"));
+        }
+        Ok(vec![
+            CONTROL_PAGE | v,
+            MEMBER_PAGE | (page_bits(offer, MEMBER_PAGE) & KNOWN_MEMBER_CAPABILITIES),
+        ])
+    }
+
+    /// Member side: check a broker's answer and return the selected control version.
+    pub fn check_answer(answer: &[u32]) -> RRResult<u32> {
+        let v = page_bits(answer, CONTROL_PAGE);
+        if v.count_ones() != 1 || v & SUPPORTED_CONTROL_VERSIONS == 0 {
+            return Err(RRError::protocol("ManagedTransport unsupported broker protocol version"));
+        }
+        Ok(v)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pages() {
+            let caps = [CONTROL_PAGE | 1, MEMBER_PAGE | CAN_LISTEN, CONTROL_PAGE | 4, 0x0200_0001];
+            assert_eq!(page_bits(&caps, CONTROL_PAGE), 5);
+            assert_eq!(page_bits(&caps, MEMBER_PAGE), CAN_LISTEN);
+            assert_eq!(page_bits(&caps, 0x1020_0000), 0);
+            assert_eq!(select_highest_version(5), 4);
+            assert_eq!(select_highest_version(0), 0);
+            assert_eq!(select_highest_version(0x8000_0000), 0x8000_0000);
+        }
+
+        #[test]
+        fn negotiate() {
+            // A member offering V1 and a future version settles on V1
+            let offer = [CONTROL_PAGE | CONTROL_V1 | 0x8, MEMBER_PAGE | CAN_LISTEN | 0x400];
+            let a = broker_answer(&offer).unwrap();
+            assert_eq!(a, vec![CONTROL_PAGE | CONTROL_V1, MEMBER_PAGE | CAN_LISTEN]);
+            assert_eq!(check_answer(&a).unwrap(), CONTROL_V1);
+            // No shared version, or no control page
+            assert!(broker_answer(&[CONTROL_PAGE | 0x8]).is_err());
+            assert!(broker_answer(&[MEMBER_PAGE | CAN_LISTEN]).is_err());
+            // The answer must select exactly one supported version
+            assert!(check_answer(&[CONTROL_PAGE | 0x3]).is_err());
+            assert!(check_answer(&[CONTROL_PAGE | 0x8]).is_err());
+            assert!(check_answer(&[]).is_err());
+        }
+    }
 }
 
 /// Data stream modes.

@@ -1,7 +1,7 @@
 //! Control link framing and the `ManagedConnect` handshake (spec §2.2, §2.3).
 
 use crate::elements::*;
-use crate::{CONTROL_VERSION, HANDSHAKE_OP};
+use crate::{capabilities, HANDSHAKE_OP};
 use robotraconteur::message::io::read_frame_prefix;
 use robotraconteur::message::{read_message, write_message, Message, MessageEntry, MessageEntryType};
 use robotraconteur::{NodeID, RRError, RRResult};
@@ -51,13 +51,14 @@ pub(crate) fn is_single(m: &Message, t: MessageEntryType) -> bool {
 /// `ManagedConnect` request (member → broker).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ManagedConnectRequest {
-    pub version: u32,
     pub schemes: Vec<String>,
     pub role: String,
     pub token: Option<String>,
     pub nodeid: Option<String>,
     pub nodename: Option<String>,
-    pub capabilities: Vec<String>,
+    /// Paged capability codes (spec §2.4). Members build this with
+    /// [`capabilities::member_offer`].
+    pub capabilities: Vec<u32>,
     pub pid: Option<u32>,
     /// Header identity of the member, if it has one.
     pub sender_node_id: NodeID,
@@ -71,8 +72,9 @@ impl ManagedConnectRequest {
     pub fn is_server(&self) -> bool {
         self.role.split(',').any(|r| r.trim() == "server")
     }
-    pub fn has_capability(&self, c: &str) -> bool {
-        self.capabilities.iter().any(|x| x == c)
+    /// Whether the member offered a Member page feature bit.
+    pub fn has_member_capability(&self, bit: u32) -> bool {
+        capabilities::page_bits(&self.capabilities, capabilities::MEMBER_PAGE) & bit != 0
     }
 
     pub fn to_message(&self) -> Message {
@@ -80,7 +82,6 @@ impl ManagedConnectRequest {
         m.header.sender_node_id = self.sender_node_id;
         m.header.sender_node_name = self.sender_node_name.clone();
         let mut e = MessageEntry::new(MessageEntryType::StreamOp, HANDSHAKE_OP);
-        e.elements.push(u32_el("version", self.version));
         e.elements.push(string_list_el("schemes", &self.schemes));
         e.elements.push(string_el("role", &self.role));
         if let Some(t) = &self.token {
@@ -92,7 +93,7 @@ impl ManagedConnectRequest {
         if let Some(t) = &self.nodename {
             e.elements.push(string_el("nodename", t));
         }
-        e.elements.push(string_list_el("capabilities", &self.capabilities));
+        e.elements.push(u32_array_el("capabilities", &self.capabilities));
         if let Some(p) = self.pid {
             e.elements.push(u32_el("pid", p));
         }
@@ -106,13 +107,12 @@ impl ManagedConnectRequest {
         }
         let e = &m.entries[0];
         Ok(ManagedConnectRequest {
-            version: get_u32(e, "version", 0),
             schemes: get_string_list(e, "schemes"),
             role: get_string(e, "role"),
             token: get_opt_string(e, "token"),
             nodeid: get_opt_string(e, "nodeid"),
             nodename: get_opt_string(e, "nodename"),
-            capabilities: get_string_list(e, "capabilities"),
+            capabilities: get_u32_array(e, "capabilities"),
             pid: has_element(e, "pid").then(|| get_u32(e, "pid", 0)),
             sender_node_id: m.header.sender_node_id,
             sender_node_name: m.header.sender_node_name.clone(),
@@ -123,7 +123,9 @@ impl ManagedConnectRequest {
 /// `ManagedConnect` response (broker → member).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ManagedConnectResponse {
-    pub version: u32,
+    /// Negotiated capability codes (spec §2.4). Brokers build this with
+    /// [`capabilities::broker_answer`].
+    pub capabilities: Vec<u32>,
     pub schemes: Vec<String>,
     pub nodeid: Option<String>,
     pub nodename: Option<String>,
@@ -139,6 +141,11 @@ impl ManagedConnectResponse {
         self.flags.iter().any(|x| x == f)
     }
 
+    /// The selected control protocol version bit.
+    pub fn control_version(&self) -> u32 {
+        capabilities::page_bits(&self.capabilities, capabilities::CONTROL_PAGE)
+    }
+
     /// Build the StreamOpRet message. `result` is `Err` to refuse the member.
     pub fn to_message(result: &RRResult<ManagedConnectResponse>, broker_id: NodeID, member_id: NodeID) -> Message {
         let mut m = Message::new();
@@ -147,7 +154,7 @@ impl ManagedConnectResponse {
         let mut e = MessageEntry::new(MessageEntryType::StreamOpRet, HANDSHAKE_OP);
         match result {
             Ok(r) => {
-                e.elements.push(u32_el("version", r.version));
+                e.elements.push(u32_array_el("capabilities", &r.capabilities));
                 e.elements.push(string_list_el("schemes", &r.schemes));
                 if let Some(v) = &r.nodeid {
                     e.elements.push(string_el("nodeid", v));
@@ -176,7 +183,7 @@ impl ManagedConnectResponse {
         let e = &m.entries[0];
         e.check_error()?;
         let r = ManagedConnectResponse {
-            version: get_u32(e, "version", 0),
+            capabilities: get_u32_array(e, "capabilities"),
             schemes: get_string_list(e, "schemes"),
             nodeid: get_opt_string(e, "nodeid"),
             nodename: get_opt_string(e, "nodename"),
@@ -185,9 +192,7 @@ impl ManagedConnectResponse {
             flags: get_string_list(e, "flags"),
             broker_id: m.header.sender_node_id,
         };
-        if r.version != CONTROL_VERSION {
-            return Err(RRError::protocol("ManagedTransport unsupported broker protocol version"));
-        }
+        capabilities::check_answer(&r.capabilities)?;
         Ok(r)
     }
 }
@@ -272,10 +277,11 @@ mod tests {
             let req = broker_read_handshake(&mut b, Duration::from_secs(1)).await.unwrap();
             assert_eq!(req.schemes, vec!["rr+x".to_string()]);
             assert!(req.is_server() && req.is_client());
-            assert!(req.has_capability("can_listen"));
+            assert!(req.has_member_capability(capabilities::CAN_LISTEN));
+            assert!(!req.has_member_capability(capabilities::FDPASS));
             assert_eq!(req.token.as_deref(), Some("t"));
             let r = ManagedConnectResponse {
-                version: 1,
+                capabilities: capabilities::broker_answer(&req.capabilities).unwrap(),
                 schemes: req.schemes.clone(),
                 nodename: Some("n1".into()),
                 flags: vec!["exclusive".into()],
@@ -286,18 +292,43 @@ mod tests {
                 .unwrap();
         });
         let req = ManagedConnectRequest {
-            version: 1,
             schemes: vec!["rr+x".into()],
             role: "client,server".into(),
             token: Some("t".into()),
-            capabilities: vec!["can_listen".into()],
+            capabilities: capabilities::member_offer(capabilities::CAN_LISTEN),
             ..Default::default()
         };
         let r = member_handshake(&mut a, &req, Duration::from_secs(1)).await.unwrap();
         assert_eq!(r.nodename.as_deref(), Some("n1"));
         assert!(r.has_flag("exclusive"));
         assert_eq!(r.broker_id, broker_id);
+        assert_eq!(r.control_version(), capabilities::CONTROL_V1);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_bad_version_answer() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let req = broker_read_handshake(&mut b, Duration::from_secs(1)).await.unwrap();
+            let r = ManagedConnectResponse {
+                // a version the member did not offer
+                capabilities: vec![capabilities::CONTROL_PAGE | 0x8],
+                schemes: req.schemes.clone(),
+                ..Default::default()
+            };
+            write_frame(&mut b, &ManagedConnectResponse::to_message(&Ok(r), NodeID::ANY, NodeID::ANY))
+                .await
+                .unwrap();
+        });
+        let req = ManagedConnectRequest {
+            schemes: vec!["rr+x".into()],
+            role: "client".into(),
+            capabilities: capabilities::member_offer(0),
+            ..Default::default()
+        };
+        let e = member_handshake(&mut a, &req, Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(e.name, "RobotRaconteur.ProtocolError");
     }
 
     #[tokio::test]
@@ -313,9 +344,9 @@ mod tests {
             write_frame(&mut b, &m).await.unwrap();
         });
         let req = ManagedConnectRequest {
-            version: 1,
             schemes: vec!["rr+x".into()],
             role: "client".into(),
+            capabilities: capabilities::member_offer(0),
             ..Default::default()
         };
         let e = member_handshake(&mut a, &req, Duration::from_secs(1)).await.unwrap_err();

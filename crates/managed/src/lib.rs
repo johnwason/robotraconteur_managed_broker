@@ -525,18 +525,14 @@ impl Inner {
                 UnixStream::from_std(std_s)?
             }
         };
-        let mut caps = Vec::new();
-        if self.opts.can_listen {
-            caps.push(capabilities::CAN_LISTEN.to_string());
-        }
+        let member_caps = if self.opts.can_listen { capabilities::CAN_LISTEN } else { 0 };
         let req = ManagedConnectRequest {
-            version: CONTROL_VERSION,
             schemes: self.schemes.clone(),
             role: self.opts.role(),
             token: self.opts.token.clone(),
             nodeid: None,
             nodename: if node.node_name().is_empty() { self.opts.nodename.clone() } else { None },
-            capabilities: caps,
+            capabilities: capabilities::member_offer(member_caps),
             pid: Some(std::process::id()),
             sender_node_id: node.node_id(),
             sender_node_name: node.node_name(),

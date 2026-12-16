@@ -1,6 +1,6 @@
 //! Data stream preface (spec §3.1).
 
-use crate::{status, MAX_TICKET_LEN, MIN_TICKET_LEN, PREFACE_MAGIC, PREFACE_VERSION};
+use crate::{status, MAX_TICKET_LEN, MIN_TICKET_LEN, PREFACE_MAGIC, PREFACE_V1, SUPPORTED_PREFACE_VERSIONS};
 use robotraconteur::{RRError, RRResult};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -8,16 +8,19 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub fn encode_preface(ticket: &[u8]) -> Vec<u8> {
     let mut o = Vec::with_capacity(8 + ticket.len());
     o.extend_from_slice(PREFACE_MAGIC);
-    o.extend_from_slice(&PREFACE_VERSION.to_le_bytes());
+    o.extend_from_slice(&SUPPORTED_PREFACE_VERSIONS.to_le_bytes());
     o.extend_from_slice(&(ticket.len() as u16).to_le_bytes());
     o.extend_from_slice(ticket);
     o
 }
 
+/// The reply carries the selected version on OK (V1, the only one), otherwise the supported
+/// versions mask.
 pub fn encode_preface_reply(st: u16) -> [u8; 8] {
+    let ver = if st == status::OK { PREFACE_V1 } else { SUPPORTED_PREFACE_VERSIONS };
     let mut o = [0u8; 8];
     o[..4].copy_from_slice(PREFACE_MAGIC);
-    o[4..6].copy_from_slice(&PREFACE_VERSION.to_le_bytes());
+    o[4..6].copy_from_slice(&ver.to_le_bytes());
     o[6..8].copy_from_slice(&st.to_le_bytes());
     o
 }
@@ -52,6 +55,10 @@ where
                 preface_status_text(st)
             )));
         }
+        let ver = u16::from_le_bytes([r[4], r[5]]);
+        if ver.count_ones() != 1 || ver & SUPPORTED_PREFACE_VERSIONS == 0 {
+            return Err(RRError::protocol("ManagedTransport invalid preface reply version"));
+        }
         Ok(())
     };
     tokio::time::timeout(timeout, fut)
@@ -79,9 +86,10 @@ where
         if &h[..4] != PREFACE_MAGIC {
             return Ok(PrefaceRead::Reject(status::MALFORMED));
         }
-        let ver = u16::from_le_bytes([h[4], h[5]]);
+        let versions = u16::from_le_bytes([h[4], h[5]]);
         let len = u16::from_le_bytes([h[6], h[7]]) as usize;
-        if ver != PREFACE_VERSION {
+        // The ticket layout is the same in every version, so only whether one is shared matters
+        if versions & SUPPORTED_PREFACE_VERSIONS == 0 {
             return Ok(PrefaceRead::Reject(status::UNSUPPORTED_VERSION));
         }
         if !(MIN_TICKET_LEN..=MAX_TICKET_LEN).contains(&len) {
@@ -121,6 +129,38 @@ mod tests {
             b
         });
         client_preface(&mut a, &t, Duration::from_secs(1)).await.unwrap();
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn v1_bytes() {
+        let p = encode_preface(&[1u8; 16]);
+        assert_eq!(&p[4..6], &[1, 0]);
+        assert_eq!(&encode_preface_reply(status::OK)[4..6], &[1, 0]);
+    }
+
+    #[tokio::test]
+    async fn unknown_version() {
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let srv = tokio::spawn(async move {
+            let r = server_read_preface(&mut b, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(r, PrefaceRead::Reject(status::UNSUPPORTED_VERSION));
+        });
+        // Only an unknown version bit: refused
+        let mut p = encode_preface(&[1u8; 16]);
+        p[4..6].copy_from_slice(&0x0008u16.to_le_bytes());
+        a.write_all(&p).await.unwrap();
+        srv.await.unwrap();
+
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let srv = tokio::spawn(async move {
+            let r = server_read_preface(&mut b, Duration::from_secs(1)).await.unwrap();
+            assert_eq!(r, PrefaceRead::Ticket(vec![1u8; 16]));
+        });
+        // An unknown version bit alongside V1: accepted
+        let mut p = encode_preface(&[1u8; 16]);
+        p[4..6].copy_from_slice(&0x0009u16.to_le_bytes());
+        a.write_all(&p).await.unwrap();
         srv.await.unwrap();
     }
 

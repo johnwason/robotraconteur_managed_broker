@@ -440,9 +440,7 @@ impl Inner {
         inherited: bool,
         broker_identity: bool,
     ) -> RRResult<(Arc<Member>, ManagedConnectResponse)> {
-        if req.version != CONTROL_VERSION {
-            return Err(RRError::protocol("Unsupported version"));
-        }
+        let caps = capabilities::broker_answer(&req.capabilities)?;
         if req.schemes.is_empty() {
             return Err(RRError::invalid_argument("No schemes requested"));
         }
@@ -514,7 +512,7 @@ impl Inner {
             schemes: schemes.clone(),
             role_client: req.is_client(),
             role_server: req.is_server(),
-            can_listen: req.has_capability(capabilities::CAN_LISTEN),
+            can_listen: req.has_member_capability(capabilities::CAN_LISTEN),
             peer,
             pid: req.pid,
             inherited,
@@ -557,7 +555,7 @@ impl Inner {
             flags.push(robotraconteur_managed_proto::flags::CLOSE_DIRECT_ON_BROKER_LOSS.to_string());
         }
         let resp = ManagedConnectResponse {
-            version: CONTROL_VERSION,
+            capabilities: caps,
             schemes,
             nodeid: assigned_id.map(|i| i.to_string()),
             nodename: assigned_name,
