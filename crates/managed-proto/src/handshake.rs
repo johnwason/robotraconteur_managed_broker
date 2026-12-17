@@ -11,6 +11,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Largest control message accepted (service index replies can be large).
 pub const MAX_CONTROL_MESSAGE_SIZE: usize = 12 * 1024 * 1024;
 
+/// Largest message accepted before the handshake is complete: the broker has not authenticated
+/// the member yet (spec §2.2).
+pub const MAX_HANDSHAKE_MESSAGE_SIZE: usize = 64 * 1024;
+
 /// Read one message-format-2 (or 4) framed message.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> RRResult<Message> {
     let mut prefix = [0u8; 10];
@@ -215,7 +219,7 @@ where
     let fut = async {
         write_frame(s, &req.to_message()).await?;
         loop {
-            let m = read_frame(s, MAX_CONTROL_MESSAGE_SIZE).await?;
+            let m = read_frame(s, MAX_HANDSHAKE_MESSAGE_SIZE).await?;
             if is_single(&m, MessageEntryType::ConnectionTest) {
                 write_frame(s, &connection_test_ret(&m, req.sender_node_id)).await?;
                 continue;
@@ -246,7 +250,7 @@ where
 {
     let fut = async {
         loop {
-            let m = read_frame(s, MAX_CONTROL_MESSAGE_SIZE).await?;
+            let m = read_frame(s, MAX_HANDSHAKE_MESSAGE_SIZE).await?;
             if is_single(&m, MessageEntryType::ConnectionTest) {
                 write_frame(s, &connection_test_ret(&m, NodeID::ANY)).await?;
                 continue;
@@ -336,6 +340,21 @@ mod tests {
             ..Default::default()
         };
         let e = member_handshake(&mut a, &req, Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(e.name, "RobotRaconteur.ProtocolError");
+    }
+
+    #[tokio::test]
+    async fn handshake_size_limit() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let req = ManagedConnectRequest {
+            schemes: vec!["rr+x".into()],
+            role: "client".into(),
+            token: Some("t".repeat(MAX_HANDSHAKE_MESSAGE_SIZE)),
+            capabilities: capabilities::member_offer(0),
+            ..Default::default()
+        };
+        tokio::spawn(async move { write_frame(&mut a, &req.to_message()).await });
+        let e = broker_read_handshake(&mut b, Duration::from_secs(1)).await.unwrap_err();
         assert_eq!(e.name, "RobotRaconteur.ProtocolError");
     }
 

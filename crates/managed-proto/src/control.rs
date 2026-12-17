@@ -22,6 +22,8 @@ pub trait ControlHandler: Send + Sync + 'static {
     /// Handle a request. Return the response elements, or an error that is sent back as the
     /// entry error. Unknown operations should return `RRError::member_not_found`.
     async fn handle_request(&self, link: Arc<ControlLink>, req: MessageEntry) -> RRResult<Vec<MessageElement>>;
+    /// A response whose request timed out or was dropped.
+    fn late_response(&self, _link: &Arc<ControlLink>, _res: MessageEntry) {}
     /// The link closed (called once).
     fn link_closed(&self, _link: &Arc<ControlLink>) {}
 }
@@ -256,8 +258,13 @@ impl ControlLink {
         match e.entry_type {
             MessageEntryType::FunctionCallRes => {
                 let tx = self.pending.lock().unwrap().remove(&e.request_id);
-                if let Some(tx) = tx {
-                    let _ = tx.send(Ok(e));
+                let late = match tx {
+                    // the send fails if the caller dropped the request
+                    Some(tx) => tx.send(Ok(e)).err().and_then(Result::ok),
+                    None => Some(e),
+                };
+                if let (Some(e), Some(h)) = (late, self.handler()) {
+                    h.late_response(self, e);
                 }
             }
             MessageEntryType::FunctionCallReq => {

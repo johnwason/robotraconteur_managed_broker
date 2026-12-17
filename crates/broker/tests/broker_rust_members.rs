@@ -329,7 +329,7 @@ async fn revocation_of_pending_direct_stream() {
 
     // Revoked while the listener waits: the listener goes away
     let r = ask().await.unwrap();
-    let (id, addr) = (proto::get_u32(&r, "connection_id", 0), proto::get_string(&r, "address"));
+    let (id, addr) = (proto::get_u64(&r, "connection_id", 0), proto::get_string(&r, "address"));
     assert!(std::path::Path::new(&addr).exists());
     f.broker.revoke(&[id]).await;
     wait_for(|| !std::path::Path::new(&addr).exists(), "the listener to be removed").await;
@@ -337,7 +337,7 @@ async fn revocation_of_pending_direct_stream() {
 
     // Revoked after the dial but before the preface: the ticket is refused
     let r = ask().await.unwrap();
-    let (id, addr) = (proto::get_u32(&r, "connection_id", 0), proto::get_string(&r, "address"));
+    let (id, addr) = (proto::get_u64(&r, "connection_id", 0), proto::get_string(&r, "address"));
     let mut s = tokio::net::UnixStream::connect(&addr).await.unwrap();
     wait_for(|| !std::path::Path::new(&addr).exists(), "the accept").await;
     f.broker.revoke(&[id]).await;
@@ -349,6 +349,157 @@ async fn revocation_of_pending_direct_stream() {
     let m = f.broker.find_member_by_name("managed_server").unwrap();
     assert!(f.broker.member_connections(m.id).is_empty());
     raw.close();
+}
+
+/// `connect_in_background`: start before the broker exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_in_background() {
+    init_tracing();
+    let dir = tempfile::Builder::new().prefix("rrb").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("broker.sock");
+    let mut o = opts("client,server");
+    o.connect_in_background = true;
+    o.nodename = Some("late_server".into());
+    let node = RobotRaconteurNode::new();
+    let st = ManagedTransport::new(&node, &path, &[SCHEME], o.clone()).unwrap();
+    node.register_transport(st.clone());
+    service_test::register_test_services(&node).unwrap();
+    let start = std::time::Instant::now();
+    st.start().await.unwrap();
+    assert_eq!(node.node_name(), "late_server");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(!st.is_broker_connected());
+    st.start().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let broker = BrokerBuilder::new(&path).start().await.unwrap();
+    let f = Fixture { _dir: dir, path, broker };
+    wait_for(|| st.is_broker_connected(), "the transport to connect").await;
+    let (c, _ct) = client(&f).await;
+    let _ctx = ping(&c, "late_server").await.unwrap();
+    st.start().await.unwrap();
+    assert_eq!(f.broker.members().len(), 2);
+
+    let mut bad = o.clone();
+    bad.reconnect_period = None;
+    assert!(ManagedTransport::new(&node, &f.path, &["rr+other"], bad).is_err());
+}
+
+/// How [`StubServer`] answers a `direct` request.
+enum DirectAnswer {
+    Refuse,
+    Address(String),
+    /// Answers after the delay, then reports its own side closed.
+    Slow(Duration, String),
+}
+
+/// A server member that only speaks the control protocol and records the requested modes.
+struct StubServer {
+    direct: DirectAnswer,
+    modes: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl proto::ControlHandler for StubServer {
+    async fn handle_request(
+        &self,
+        l: Arc<proto::ControlLink>,
+        r: robotraconteur::message::MessageEntry,
+    ) -> RRResult<Vec<robotraconteur::message::MessageElement>> {
+        if r.member_name != proto::ops::INCOMING_TRANSPORT_CONNECTION {
+            return Err(RRError::member_not_found("unknown"));
+        }
+        let mode = proto::get_string(&r, "mode");
+        self.modes.lock().unwrap().push(mode.clone());
+        if mode == "relay" {
+            return Ok(Vec::new());
+        }
+        match &self.direct {
+            DirectAnswer::Refuse => Err(RRError::system_resource("cannot listen")),
+            DirectAnswer::Address(a) => Ok(vec![proto::string_el("address", a)]),
+            DirectAnswer::Slow(d, a) => {
+                tokio::time::sleep(*d).await;
+                let ids = vec![proto::u64_array_el("connection_ids", &[proto::get_u64(&r, "connection_id", 0)])];
+                tokio::spawn(async move {
+                    let _ = l.request(proto::ops::CONNECTIONS_CLOSED, ids, Duration::from_secs(5)).await;
+                });
+                Ok(vec![proto::string_el("address", a)])
+            }
+        }
+    }
+}
+
+async fn stub_server(f: &Fixture, direct: DirectAnswer) -> (Arc<StubServer>, Arc<proto::ControlLink>) {
+    let mut s = tokio::net::UnixStream::connect(&f.path).await.unwrap();
+    let req = proto::ManagedConnectRequest {
+        capabilities: proto::capabilities::member_offer(proto::capabilities::CAN_LISTEN),
+        schemes: vec![SCHEME.into()],
+        role: "server".into(),
+        nodename: Some("stub".into()),
+        ..Default::default()
+    };
+    let r = proto::member_handshake(&mut s, &req, Duration::from_secs(5)).await.unwrap();
+    let h = Arc::new(StubServer { direct, modes: Default::default() });
+    let any = robotraconteur::NodeID::ANY;
+    let l = proto::ControlLink::start_owned(s, h.clone(), any, String::new(), r.broker_id, Default::default());
+    (h, l)
+}
+
+/// The broker uses relay mode if the target cannot open a listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn target_listen_failure_uses_relay_mode() {
+    let f = broker().await;
+    let (stub, _sl) = stub_server(&f, DirectAnswer::Refuse).await;
+    let raw = raw_client(&f).await;
+    let r = raw
+        .request(
+            proto::ops::REQUEST_TRANSPORT_CONNECTION,
+            vec![proto::string_el("url", &url("stub", "svc"))],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto::get_string(&r, "mode"), "relay");
+    assert_eq!(*stub.modes.lock().unwrap(), ["direct", "relay"]);
+    // only the relay record is left
+    assert_eq!(f.broker.connection_count(), 1);
+}
+
+/// A connect error other than "listener not there" asks for relay mode without retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_listener_uses_relay_mode() {
+    use robotraconteur::transport::{parse_connection_url, Transport};
+    let f = broker().await;
+    // ENOTDIR: the parent is a file
+    let file = f.broker.listen_dir().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let addr = file.join("x.sock").to_string_lossy().to_string();
+    let (stub, _sl) = stub_server(&f, DirectAnswer::Address(addr)).await;
+    let (_c, ct) = client(&f).await;
+    let u = parse_connection_url(&url("stub", "svc")).unwrap();
+    let start = std::time::Instant::now();
+    let t = tokio::spawn(async move { ct.create_transport_connection(&u, 1).await.map(|_| ()) });
+    wait_for(|| stub.modes.lock().unwrap().len() == 2, "the relay request").await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(*stub.modes.lock().unwrap(), ["direct", "relay"]);
+    t.abort();
+}
+
+/// The member releases a stream whose answer arrives after the caller gave up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_connection_response_is_released() {
+    use robotraconteur::transport::{parse_connection_url, Transport};
+    let f = broker().await;
+    let addr = f.broker.listen_dir().join("x.sock").to_string_lossy().to_string();
+    let (stub, _sl) = stub_server(&f, DirectAnswer::Slow(Duration::from_millis(500), addr)).await;
+    let (_c, ct) = client(&f).await;
+    let u = parse_connection_url(&url("stub", "svc")).unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(200), ct.create_transport_connection(&u, 1)).await;
+    assert!(r.is_err());
+    assert_eq!(f.broker.connection_count(), 1);
+    wait_for(|| f.broker.connection_count() == 0, "the record to be released").await;
+    assert_eq!(*stub.modes.lock().unwrap(), ["direct"]);
+    assert!(ct.is_broker_connected());
 }
 
 /// A client member that claims another NodeID on the stream than the one it registered.
@@ -495,6 +646,9 @@ async fn paths_sent_to_members_must_be_absolute() {
     let broker = BrokerBuilder::new(&path).start().await.unwrap();
     assert!(broker.listen_dir().is_absolute());
     assert!(broker.data_path().is_absolute());
+    // and so is the path given to child processes
+    let env = broker.env_entry(&[SCHEME.to_string()], None).unwrap();
+    assert_eq!(env, format!("{SCHEME}@{}", std::path::absolute(&path).unwrap().display()));
     let f = Fixture { _dir: dir, path, broker };
     let (_s, _st) = server(&f, "managed_server", opts("server")).await;
     let (c, ct) = client(&f).await;

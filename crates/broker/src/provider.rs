@@ -26,7 +26,7 @@ pub enum Resolution {
 /// A data stream handed to a provider.
 pub struct TakeoverStream {
     pub stream: UnixStream,
-    pub connection_id: u32,
+    pub connection_id: u64,
 }
 
 /// One row of a `QueryNodes` answer.

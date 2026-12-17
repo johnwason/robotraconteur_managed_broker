@@ -129,13 +129,14 @@ impl BrokerBuilder {
     pub async fn start(self) -> RRResult<Broker> {
         let mode = self.options.socket_mode;
         let (control, control_path) = match self.socket {
-            BrokerSocket::Path(p) => (bind_socket(&p, mode).await?, Some(p)),
+            BrokerSocket::Path(p) => (bind_socket(&p, mode).await?, Some(std::path::absolute(&p)?)),
             BrokerSocket::Listener(l) => {
                 let path = l.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
                 l.set_nonblocking(true)?;
-                (UnixListener::from_std(l)?, path)
+                (UnixListener::from_std(l)?, path.map(std::path::absolute).transpose()?)
             }
         };
+        // Absolute, because members and child processes have their own working directory
         let base = control_path.clone().ok_or_else(|| {
             RRError::invalid_argument("data_path and listen_dir are required for unnamed listeners")
         });
@@ -146,13 +147,12 @@ impl BrokerBuilder {
         };
         let data_path = match self.data_path {
             Some(p) => p,
-            // Follows the control socket path, which may be relative
-            None => std::path::absolute(stem("-data.sock")?)?,
+            None => stem("-data.sock")?,
         };
         check_absolute("Data socket", &data_path)?;
         let listen_dir = match self.listen_dir {
             Some(p) => p,
-            None => std::path::absolute(stem("-listen")?)?,
+            None => stem("-listen")?,
         };
         check_listen_dir(&listen_dir)?;
         std::fs::create_dir_all(&listen_dir)?;
@@ -250,8 +250,8 @@ struct Inner {
 struct State {
     next_member: u64,
     members: HashMap<u64, Arc<Member>>,
-    next_conn: u32,
-    conns: HashMap<u32, ConnRecord>,
+    next_conn: u64,
+    conns: HashMap<u64, ConnRecord>,
     tickets: Vec<TicketSlot>,
 }
 
@@ -295,7 +295,7 @@ impl Party {
 
 impl State {
     /// Remove the unused tickets of these connections. Drop the result with the state unlocked.
-    fn take_conn_tickets(&mut self, ids: &[u32]) -> Vec<TicketSlot> {
+    fn take_conn_tickets(&mut self, ids: &[u64]) -> Vec<TicketSlot> {
         let (gone, keep) = std::mem::take(&mut self.tickets)
             .into_iter()
             .partition(|t| ids.contains(&t.kind.conn_id()));
@@ -330,12 +330,12 @@ struct TicketSlot {
 
 enum SlotKind {
     Pair { pair: Arc<ProxyPair>, side_a: bool },
-    Takeover { conn_id: u32, sink: oneshot::Sender<TakeoverStream> },
-    Incoming { conn_id: u32, sink: oneshot::Sender<UnixStream> },
+    Takeover { conn_id: u64, sink: oneshot::Sender<TakeoverStream> },
+    Incoming { conn_id: u64, sink: oneshot::Sender<UnixStream> },
 }
 
 impl SlotKind {
-    fn conn_id(&self) -> u32 {
+    fn conn_id(&self) -> u64 {
         match self {
             SlotKind::Pair { pair, .. } => pair.conn_id,
             SlotKind::Takeover { conn_id, .. } | SlotKind::Incoming { conn_id, .. } => *conn_id,
@@ -347,7 +347,7 @@ impl SlotKind {
 /// connection record goes when the last of them does. Never drop one with the state locked.
 struct ProxyPair {
     broker: Weak<Inner>,
-    conn_id: u32,
+    conn_id: u64,
     cancel: CancellationToken,
     slots: Mutex<(Option<UnixStream>, Option<UnixStream>)>,
 }
@@ -440,10 +440,10 @@ impl Inner {
             .cloned()
     }
 
-    fn new_conn(&self, kind: RecordKind, parties: Vec<Party>) -> (u32, CancellationToken) {
+    fn new_conn(&self, kind: RecordKind, parties: Vec<Party>) -> (u64, CancellationToken) {
         let mut st = self.state.lock().unwrap();
         loop {
-            st.next_conn = st.next_conn.wrapping_add(1);
+            st.next_conn += 1;
             let id = st.next_conn;
             if id != 0 && !st.conns.contains_key(&id) {
                 let cancel = self.closed.child_token();
@@ -461,7 +461,7 @@ impl Inner {
     }
 
     /// Forget a connection: cut it if it is relayed, and void its unused tickets.
-    fn drop_conn(&self, id: u32) {
+    fn drop_conn(&self, id: u64) {
         let (rec, tickets) = {
             let mut st = self.state.lock().unwrap();
             (st.conns.remove(&id), st.take_conn_tickets(&[id]))
@@ -473,7 +473,7 @@ impl Inner {
     }
 
     /// Error if connection `id` was revoked while it was being set up.
-    fn check_not_revoked(&self, id: u32) -> RRResult<()> {
+    fn check_not_revoked(&self, id: u64) -> RRResult<()> {
         if self.state.lock().unwrap().conns.contains_key(&id) {
             Ok(())
         } else {
@@ -482,7 +482,7 @@ impl Inner {
     }
 
     /// `ConnectionsClosed`: release this member's side of its `direct` connections.
-    fn connections_closed(&self, m: &MemberInfo, ids: &[u32]) {
+    fn connections_closed(&self, m: &MemberInfo, ids: &[u64]) {
         let mut st = self.state.lock().unwrap();
         for id in ids {
             let Some(c) = st.conns.get_mut(id).filter(|c| c.kind == RecordKind::Direct) else { continue };
@@ -497,7 +497,7 @@ impl Inner {
 
     /// `ConnectionsResumed`: move the listed `direct` connections to the member's new control
     /// link and release the ones it no longer has. Returns the ids the member must close.
-    fn connections_resumed(&self, m: &MemberInfo, ids: &[u32]) -> Vec<u32> {
+    fn connections_resumed(&self, m: &MemberInfo, ids: &[u64]) -> Vec<u64> {
         let mut st = self.state.lock().unwrap();
         let mut accepted = Vec::new();
         for (id, c) in st.conns.iter_mut().filter(|(_, c)| c.kind == RecordKind::Direct) {
@@ -775,12 +775,12 @@ impl Inner {
                 Ok(Vec::new())
             }
             ops::CONNECTIONS_CLOSED => {
-                self.connections_closed(&m.info(), &get_u32_array(&req, "connection_ids"));
+                self.connections_closed(&m.info(), &get_u64_array(&req, "connection_ids"));
                 Ok(Vec::new())
             }
             ops::CONNECTIONS_RESUMED => {
-                let close = self.connections_resumed(&m.info(), &get_u32_array(&req, "connection_ids"));
-                Ok(vec![u32_array_el("close_ids", &close)])
+                let close = self.connections_resumed(&m.info(), &get_u64_array(&req, "connection_ids"));
+                Ok(vec![u64_array_el("close_ids", &close)])
             }
             ops::QUERY_NODES => self.query_nodes(m, &req).await,
             ops::REQUEST_TRANSPORT_CONNECTION => self.request_connection(m, &req).await,
@@ -873,7 +873,7 @@ impl Inner {
                         string_el("mode", modes::RELAY),
                         string_el("address", &self.data_path.to_string_lossy()),
                         string_el("ticket", &encode_ticket(&t)),
-                        u32_el("connection_id", conn_id),
+                        u64_el("connection_id", conn_id),
                     ];
                     attestation_elements(&peer, &mut ret);
                     return Ok(ret);
@@ -888,68 +888,109 @@ impl Inner {
             mode = Mode::Relay;
         }
         let blink = b.link()?;
+        // A relay fallback stays within the time of one attempt, because A is waiting (spec §3.2)
+        let deadline = Instant::now() + self.options.request_timeout;
+        if mode == Mode::Direct {
+            if let Some(ret) = self.direct_connection(&ai, &bi, &blink, &url_s).await? {
+                return Ok(ret);
+            }
+        }
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        self.relay_connection(&ai, &bi, &blink, &url_s, timeout).await
+    }
+
+    /// Register a connection and start its two messages: the `IncomingTransportConnection`
+    /// request and the answer to the requester.
+    fn begin_connection(
+        &self,
+        ai: &MemberInfo,
+        bi: &MemberInfo,
+        mode: Mode,
+        url: &str,
+    ) -> (u64, CancellationToken, Vec<MessageElement>, Vec<MessageElement>) {
         let kind = match mode {
             Mode::Direct => RecordKind::Direct,
             Mode::Relay => RecordKind::Relay,
         };
-        let (conn_id, cancel) = self.new_conn(kind, vec![Party::of(&ai), Party::of(&bi)]);
-
+        let (conn_id, cancel) = self.new_conn(kind, vec![Party::of(ai), Party::of(bi)]);
         let mut inc = vec![
             string_el("mode", mode.as_str()),
-            u32_el("connection_id", conn_id),
-            string_el("url", &url_s),
+            u64_el("connection_id", conn_id),
+            string_el("url", url),
         ];
-        attestation_elements(&self.policy.attest(&ai, &bi), &mut inc);
-        let mut ret = vec![string_el("mode", mode.as_str()), u32_el("connection_id", conn_id)];
-        attestation_elements(&self.policy.attest(&bi, &ai), &mut ret);
-        let timeout = self.options.request_timeout;
+        attestation_elements(&self.policy.attest(ai, bi), &mut inc);
+        let mut ret = vec![string_el("mode", mode.as_str()), u64_el("connection_id", conn_id)];
+        attestation_elements(&self.policy.attest(bi, ai), &mut ret);
+        (conn_id, cancel, inc, ret)
+    }
 
-        match mode {
-            Mode::Relay => {
-                let ta = new_ticket_bytes(MIN_TICKET_LEN);
-                let tb = new_ticket_bytes(MIN_TICKET_LEN);
-                let pair = Arc::new(ProxyPair {
-                    broker: self.self_weak.clone(),
-                    conn_id,
-                    cancel,
-                    slots: Mutex::new((None, None)),
-                });
-                self.add_ticket(ta.clone(), SlotKind::Pair { pair: pair.clone(), side_a: true });
-                self.add_ticket(tb.clone(), SlotKind::Pair { pair, side_a: false });
-                let data = self.data_path.to_string_lossy().to_string();
-                inc.push(string_el("ticket", &encode_ticket(&tb)));
-                inc.push(string_el("address", &data));
-                ret.push(string_el("ticket", &encode_ticket(&ta)));
-                ret.push(string_el("address", &data));
-                if let Err(e) = blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
-                    self.drop_conn(conn_id);
+    /// Arrange a `direct` stream. `None` if the target answered that it cannot: use relay mode.
+    async fn direct_connection(
+        &self,
+        ai: &MemberInfo,
+        bi: &MemberInfo,
+        blink: &ControlLink,
+        url: &str,
+    ) -> RRResult<Option<Vec<MessageElement>>> {
+        let (conn_id, _, mut inc, mut ret) = self.begin_connection(ai, bi, Mode::Direct, url);
+        let t = encode_ticket(&new_ticket_bytes(MIN_TICKET_LEN));
+        inc.push(string_el("ticket", &t));
+        inc.push(string_el("listen_dir", &self.listen_dir.to_string_lossy()));
+        ret.push(string_el("ticket", &t));
+        let timeout = self.options.request_timeout;
+        let r = match blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+            Ok(r) => r,
+            Err(e) => {
+                let revoked = self.check_not_revoked(conn_id);
+                self.drop_conn(conn_id);
+                revoked?;
+                if blink.is_closed() || e.name == "RobotRaconteur.RequestTimeout" {
                     return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
                 }
-                self.check_not_revoked(conn_id)?;
-                Ok(ret)
+                tracing::debug!("Target cannot accept a direct connection, using relay mode: {e}");
+                return Ok(None);
             }
-            Mode::Direct => {
-                let t = encode_ticket(&new_ticket_bytes(MIN_TICKET_LEN));
-                inc.push(string_el("ticket", &t));
-                inc.push(string_el("listen_dir", &self.listen_dir.to_string_lossy()));
-                ret.push(string_el("ticket", &t));
-                let r = match blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.drop_conn(conn_id);
-                        return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
-                    }
-                };
-                let addr = get_string(&r, "address");
-                if !Path::new(&addr).starts_with(&self.listen_dir) {
-                    self.drop_conn(conn_id);
-                    return Err(RRError::connection("Target listened outside the broker listen directory"));
-                }
-                ret.push(string_el("address", &addr));
-                self.check_not_revoked(conn_id)?;
-                Ok(ret)
-            }
+        };
+        let addr = get_string(&r, "address");
+        if !Path::new(&addr).starts_with(&self.listen_dir) {
+            self.drop_conn(conn_id);
+            return Err(RRError::connection("Target listened outside the broker listen directory"));
         }
+        ret.push(string_el("address", &addr));
+        self.check_not_revoked(conn_id)?;
+        Ok(Some(ret))
+    }
+
+    async fn relay_connection(
+        &self,
+        ai: &MemberInfo,
+        bi: &MemberInfo,
+        blink: &ControlLink,
+        url: &str,
+        timeout: Duration,
+    ) -> RRResult<Vec<MessageElement>> {
+        let (conn_id, cancel, mut inc, mut ret) = self.begin_connection(ai, bi, Mode::Relay, url);
+        let ta = new_ticket_bytes(MIN_TICKET_LEN);
+        let tb = new_ticket_bytes(MIN_TICKET_LEN);
+        let pair = Arc::new(ProxyPair {
+            broker: self.self_weak.clone(),
+            conn_id,
+            cancel,
+            slots: Mutex::new((None, None)),
+        });
+        self.add_ticket(ta.clone(), SlotKind::Pair { pair: pair.clone(), side_a: true });
+        self.add_ticket(tb.clone(), SlotKind::Pair { pair, side_a: false });
+        let data = self.data_path.to_string_lossy().to_string();
+        inc.push(string_el("ticket", &encode_ticket(&tb)));
+        inc.push(string_el("address", &data));
+        ret.push(string_el("ticket", &encode_ticket(&ta)));
+        ret.push(string_el("address", &data));
+        if let Err(e) = blink.request(ops::INCOMING_TRANSPORT_CONNECTION, inc, timeout).await {
+            self.drop_conn(conn_id);
+            return Err(RRError::connection(format!("Target refused connection: {}", e.message)));
+        }
+        self.check_not_revoked(conn_id)?;
+        Ok(ret)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1187,7 +1228,7 @@ impl Broker {
     /// mesh peer). The member dials back in `relay` mode; the returned stream carries Robot
     /// Raconteur framing in which the provider's remote side is the client and must send
     /// `CreateConnection`.
-    pub async fn open_incoming(&self, member: u64, url: &str, peer: &Attestation) -> RRResult<(UnixStream, u32)> {
+    pub async fn open_incoming(&self, member: u64, url: &str, peer: &Attestation) -> RRResult<(UnixStream, u64)> {
         let inner = &self.0;
         let m = inner.member(member).ok_or_else(|| RRError::node_not_found("No such member"))?;
         let mi = m.info();
@@ -1201,7 +1242,7 @@ impl Broker {
         inner.add_ticket(t.clone(), SlotKind::Incoming { conn_id, sink: tx });
         let mut inc = vec![
             string_el("mode", modes::RELAY),
-            u32_el("connection_id", conn_id),
+            u64_el("connection_id", conn_id),
             string_el("url", url),
             string_el("ticket", &encode_ticket(&t)),
             string_el("address", &inner.data_path.to_string_lossy()),
@@ -1223,9 +1264,9 @@ impl Broker {
 
     /// Revoke connections: relayed streams are cut and both parties are told to close them
     /// (`CloseConnections`).
-    pub async fn revoke(&self, conn_ids: &[u32]) {
+    pub async fn revoke(&self, conn_ids: &[u64]) {
         let inner = &self.0;
-        let mut per_member: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut per_member: HashMap<u64, Vec<u64>> = HashMap::new();
         let tickets = {
             let mut st = inner.state.lock().unwrap();
             for id in conn_ids {
@@ -1246,7 +1287,7 @@ impl Broker {
                     let _ = l
                         .request(
                             ops::CLOSE_CONNECTIONS,
-                            vec![u32_array_el("connection_ids", &ids)],
+                            vec![u64_array_el("connection_ids", &ids)],
                             inner.options.request_timeout,
                         )
                         .await;
@@ -1256,9 +1297,9 @@ impl Broker {
     }
 
     /// Connection ids in which `member` takes part.
-    pub fn member_connections(&self, member: u64) -> Vec<u32> {
+    pub fn member_connections(&self, member: u64) -> Vec<u64> {
         let st = self.0.state.lock().unwrap();
-        let mut v: Vec<u32> = st
+        let mut v: Vec<u64> = st
             .conns
             .iter()
             .filter(|(_, c)| c.parties.iter().any(|p| p.attached_to(member)))

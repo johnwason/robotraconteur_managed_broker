@@ -20,6 +20,14 @@ pub fn u32_array_el(name: &str, v: &[u32]) -> MessageElement {
     MessageElement::new(name, MessageElementData::UInt32(v.to_vec()))
 }
 
+pub fn u64_el(name: &str, v: u64) -> MessageElement {
+    MessageElement::new(name, MessageElementData::UInt64(vec![v]))
+}
+
+pub fn u64_array_el(name: &str, v: &[u64]) -> MessageElement {
+    MessageElement::new(name, MessageElementData::UInt64(v.to_vec()))
+}
+
 pub fn string_list_el(name: &str, v: &[String]) -> MessageElement {
     MessageElement::new(
         name,
@@ -60,6 +68,20 @@ pub fn get_u32(e: &MessageEntry, name: &str, default: u32) -> u32 {
 pub fn get_u32_array(e: &MessageEntry, name: &str) -> Vec<u32> {
     match e.try_find_element(name).map(|x| &x.data) {
         Some(MessageElementData::UInt32(v)) => v.clone(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn get_u64(e: &MessageEntry, name: &str, default: u64) -> u64 {
+    match e.try_find_element(name).map(|x| &x.data) {
+        Some(MessageElementData::UInt64(v)) if v.len() == 1 => v[0],
+        _ => default,
+    }
+}
+
+pub fn get_u64_array(e: &MessageEntry, name: &str) -> Vec<u64> {
+    match e.try_find_element(name).map(|x| &x.data) {
+        Some(MessageElementData::UInt64(v)) => v.clone(),
         _ => Vec::new(),
     }
 }

@@ -43,7 +43,8 @@ use tokio_util::sync::CancellationToken;
 pub use robotraconteur_managed_proto as proto;
 
 /// Member options. [`ManagedTransportOptions::from_map`] accepts the string options of the C++
-/// member (`token`, `role`, `nodename`, `can_listen`, `reconnect_period`, `start_timeout`).
+/// member (`token`, `role`, `nodename`, `can_listen`, `reconnect_period`, `start_timeout`,
+/// `connect_in_background`).
 #[derive(Clone, Debug)]
 pub struct ManagedTransportOptions {
     pub token: Option<String>,
@@ -56,6 +57,11 @@ pub struct ManagedTransportOptions {
     /// Reconnect a lost control link after this period (`None` disables).
     pub reconnect_period: Option<Duration>,
     pub start_timeout: Duration,
+    /// [`ManagedTransport::start`] does not wait for the broker: the transport keeps trying every
+    /// `reconnect_period` until a broker answers, for a broker that is started later. Needs a
+    /// `reconnect_period` and a broker socket path. `start` applies `nodename` to the node if it
+    /// has none.
+    pub connect_in_background: bool,
     /// Stream settings of data connections.
     pub stream_config: StreamConnectionConfig,
 }
@@ -70,6 +76,7 @@ impl Default for ManagedTransportOptions {
             can_listen: true,
             reconnect_period: Some(Duration::from_secs(5)),
             start_timeout: Duration::from_secs(10),
+            connect_in_background: false,
             stream_config: StreamConnectionConfig {
                 heartbeat_period: Duration::from_secs(30),
                 receive_timeout: Duration::from_secs(600),
@@ -108,6 +115,7 @@ impl ManagedTransportOptions {
                     o.reconnect_period = (n > 0).then(|| Duration::from_millis(n));
                 }
                 "start_timeout" => o.start_timeout = Duration::from_millis(ms(k, v)?),
+                "connect_in_background" => o.connect_in_background = matches!(v.as_str(), "true" | "1" | "yes"),
                 _ => return Err(RRError::invalid_argument(format!("Unknown ManagedTransport option \"{k}\""))),
             }
         }
@@ -129,7 +137,7 @@ impl ManagedTransportOptions {
 pub struct ConnectionInfo {
     pub mode: String,
     pub scheme: String,
-    pub connection_id: u32,
+    pub connection_id: u64,
     /// Broker session that `connection_id` belongs to (spec §2.6).
     pub session: String,
     /// True for connections this member requested.
@@ -187,7 +195,7 @@ impl ConnectionInfo {
         Ok(ConnectionInfo {
             mode: mode.to_string(),
             scheme: scheme.to_string(),
-            connection_id: get_u32(e, "connection_id", 0),
+            connection_id: get_u64(e, "connection_id", 0),
             session: session.to_string(),
             outbound,
             attested_verified: get_u32(e, "verified", 0) != 0,
@@ -225,7 +233,7 @@ struct ConnEntry {
 /// A data stream being set up.
 struct PendingEntry {
     session: String,
-    connection_id: u32,
+    connection_id: u64,
     direct: bool,
     cancel: CancellationToken,
 }
@@ -243,7 +251,7 @@ struct StreamTable {
     pending: HashMap<u64, PendingEntry>,
     next_pending: u64,
     /// Ids revoked in this session. A stream whose setup arrives later is refused.
-    revoked: VecDeque<u32>,
+    revoked: VecDeque<u64>,
 }
 
 /// Tracks one stream during setup. Dropping it before [`Inner::register_conn`] reports a `direct`
@@ -252,7 +260,7 @@ struct PendingStream {
     inner: Arc<Inner>,
     key: u64,
     session: String,
-    connection_id: u32,
+    connection_id: u64,
     direct: bool,
     cancel: CancellationToken,
     attached: bool,
@@ -286,7 +294,7 @@ impl Drop for CloseOnDrop {
 
 /// Why an outbound attempt failed.
 enum AttemptError {
-    /// The `direct` listener is not there: ask for relay mode.
+    /// Could not connect to the `direct` listener: ask for relay mode.
     Unreachable(RRError),
     Failed(RRError),
 }
@@ -443,6 +451,18 @@ impl ManagedTransport {
         if schemes.is_empty() {
             return Err(RRError::invalid_argument("ManagedTransport requires at least one scheme"));
         }
+        if opts.connect_in_background {
+            if opts.reconnect_period.is_none() {
+                return Err(RRError::invalid_argument(
+                    "ManagedTransport option connect_in_background needs a reconnect_period",
+                ));
+            }
+            if !matches!(target, Target::Path(_)) {
+                return Err(RRError::invalid_argument(
+                    "ManagedTransport option connect_in_background needs a broker socket path",
+                ));
+            }
+        }
         let mut list: Vec<String> = Vec::new();
         for s in schemes {
             if !is_valid_scheme(s) {
@@ -481,8 +501,21 @@ impl ManagedTransport {
     }
 
     /// Connect to the broker and complete the handshake.
+    /// Connect to the broker and complete the handshake. With
+    /// [`ManagedTransportOptions::connect_in_background`] it returns at once, and the transport connects
+    /// in the background when the broker is available.
     pub async fn start(&self) -> RRResult<()> {
         let i = &self.0;
+        if i.opts.connect_in_background {
+            // The node is used before the broker answers: apply the requested name now
+            let node = i.node()?;
+            if let Some(n) = i.opts.nodename.as_ref().filter(|_| node.node_name().is_empty()) {
+                node.set_node_name(n)?;
+            }
+            i.state.lock().unwrap().started = true;
+            i.reconnect_loop_now(true);
+            return Ok(());
+        }
         let r = tokio::time::timeout(i.opts.start_timeout, i.connect_once())
             .await
             .map_err(|_| RRError::request_timeout("ManagedTransport start timed out"))?;
@@ -777,13 +810,13 @@ impl Inner {
                 .values()
                 .filter(|p| p.direct && p.session == g.session)
                 .map(|p| p.connection_id);
-            (g.session.clone(), live.chain(pending).collect::<Vec<u32>>())
+            (g.session.clone(), live.chain(pending).collect::<Vec<u64>>())
         };
         let (me, link) = (self.clone(), link.clone());
         tokio::spawn(async move {
-            let els = vec![u32_array_el("connection_ids", &ids)];
+            let els = vec![u64_array_el("connection_ids", &ids)];
             match link.request(ops::CONNECTIONS_RESUMED, els, Duration::from_secs(10)).await {
-                Ok(r) => me.revoke(&session, &get_u32_array(&r, "close_ids")),
+                Ok(r) => me.revoke(&session, &get_u64_array(&r, "close_ids")),
                 // An older broker: keep the streams
                 Err(e) => tracing::debug!("ManagedTransport could not resume connections: {e}"),
             }
@@ -792,14 +825,14 @@ impl Inner {
 
     /// Tell the broker that a `direct` stream ended. After a lost link the broker learns it from
     /// `ConnectionsResumed` instead.
-    fn report_closed(&self, session: &str, connection_id: u32) {
+    fn report_closed(&self, session: &str, connection_id: u64) {
         if self.session() != session {
             return;
         }
         let Some(link) = self.link() else { return };
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         rt.spawn(async move {
-            let els = vec![u32_array_el("connection_ids", &[connection_id])];
+            let els = vec![u64_array_el("connection_ids", &[connection_id])];
             let _ = link.request(ops::CONNECTIONS_CLOSED, els, Duration::from_secs(10)).await;
         });
     }
@@ -835,7 +868,7 @@ impl Inner {
     }
 
     /// Close every live and pending stream with one of these ids, and refuse them from now on.
-    fn revoke(&self, session: &str, ids: &[u32]) {
+    fn revoke(&self, session: &str, ids: &[u64]) {
         let (pending, conns) = {
             let mut g = self.streams.lock().unwrap();
             if g.session != session {
@@ -950,13 +983,18 @@ impl Inner {
     }
 
     fn reconnect_loop(self: &Arc<Self>) {
+        self.reconnect_loop_now(false)
+    }
+
+    /// Reconnect every `reconnect_period` until connected. With `now`, try once at once.
+    fn reconnect_loop_now(self: &Arc<Self>, now: bool) {
         let Some(period) = self.opts.reconnect_period else { return };
         if !matches!(self.target, Target::Path(_)) {
             return;
         }
         {
             let mut st = self.state.lock().unwrap();
-            if st.reconnecting || !st.started {
+            if st.reconnecting || !st.started || st.link.is_some() {
                 return;
             }
             st.reconnecting = true;
@@ -964,9 +1002,12 @@ impl Inner {
         let w = self.self_weak.clone();
         let closed = self.closed.clone();
         tokio::spawn(async move {
+            let mut first = now;
             loop {
+                let wait = if first { Duration::ZERO } else { period };
+                first = false;
                 tokio::select! {
-                    _ = tokio::time::sleep(period) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = closed.cancelled() => break,
                 }
                 let Some(i) = w.upgrade() else { return };
@@ -1198,7 +1239,7 @@ impl Inner {
             };
             let mut s = dialed.map_err(|e| {
                 let err = RRError::connection(format!("ManagedTransport connect to {addr} failed: {e}"));
-                if mode == modes::DIRECT && retryable(&e) {
+                if mode == modes::DIRECT {
                     AttemptError::Unreachable(err)
                 } else {
                     AttemptError::Failed(err)
@@ -1329,12 +1370,24 @@ impl ControlHandler for Inner {
             ops::INCOMING_TRANSPORT_CONNECTION => me.incoming(&req).await,
             ops::GET_LOCAL_NODE_SERVICES => me.local_node_services(&req),
             ops::CLOSE_CONNECTIONS => {
-                let ids = get_u32_array(&req, "connection_ids");
+                let ids = get_u64_array(&req, "connection_ids");
                 me.revoke(&me.session(), &ids);
                 Ok(Vec::new())
             }
             _ => Err(RRError::member_not_found("Unknown ManagedNodeControl operation")),
         }
+    }
+
+    /// Nothing will use the stream of a late connection response, so release it (spec §2.5).
+    fn late_response(&self, link: &Arc<ControlLink>, res: MessageEntry) {
+        if res.member_name != ops::REQUEST_TRANSPORT_CONNECTION
+            || res.check_error().is_err()
+            || get_string(&res, "mode") != modes::DIRECT
+            || !self.link().is_some_and(|l| Arc::ptr_eq(&l, link))
+        {
+            return;
+        }
+        self.report_closed(&self.session(), get_u64(&res, "connection_id", 0));
     }
 
     fn link_closed(&self, link: &Arc<ControlLink>) {
